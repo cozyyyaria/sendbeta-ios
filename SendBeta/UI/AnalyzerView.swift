@@ -23,6 +23,7 @@ struct AnalyzerView: View {
     @State private var noteDraft = ""
     @State private var confirmLeave = false
     @AppStorage("showStance") private var showStance = false
+    @State private var fullScreen = false
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -190,6 +191,22 @@ struct AnalyzerView: View {
         }
         .frame(height: 460)
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .overlay(alignment: .topTrailing) {
+            if model.hasVideo && model.placingType == nil {
+                Button { fullScreen = true } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.black.opacity(0.55), in: Circle())
+                }
+                .accessibilityLabel("Full screen")
+                .padding(12)
+            }
+        }
+        .fullScreenCover(isPresented: $fullScreen) {
+            AnalyzerFullScreen(model: model, showStance: $showStance)
+        }
         .overlay(alignment: .topLeading) {
             HStack(spacing: 6) {
                 Circle().fill(model.analysisDone ? Color.lime : Color.gold).frame(width: 8, height: 8)
