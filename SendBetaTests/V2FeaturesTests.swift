@@ -375,4 +375,30 @@ final class V2FeaturesTests: XCTestCase {
         XCTAssertEqual(result.activeHolds.count, 3)
         XCTAssertEqual(result.source, .onDeviceColorContrast)
     }
+
+    // MARK: - Improved Skeleton Tracking & Gap Bridging
+
+    func testVisionBoxFromLandmarksTracksClimberAsTheyMoveUp() {
+        let lm = pose(hy: 0.55, wristOffsetY: -0.10) // mid-wall pose inside [0, 1]
+        guard let box = SingleClimberTracker.visionBox(from: lm) else {
+            return XCTFail("Expected valid vision box from landmarks")
+        }
+        XCTAssertGreaterThan(box.midY, 0.35)
+        let predicted = SingleClimberTracker.predictNextBox(previous: box, velocity: CGVector(dx: 0.02, dy: 0.04))
+        XCTAssertGreaterThan(predicted.midY, box.midY)
+    }
+
+    func testBridgeShortGapsFillsBriefDropoutsWithoutFabricatingLongGaps() {
+        let sampled = [0, 100, 200, 300, 400, 1500]
+        // Missed frames at 100ms, 200ms, 300ms (span 400ms <= 500ms -> should bridge),
+        // then long gap 400ms -> 1500ms (1100ms > 500ms -> should NOT bridge)
+        let f0 = PoseFrame(timeMs: 0, landmarks: pose(hy: 0.80))
+        let f4 = PoseFrame(timeMs: 400, landmarks: pose(hy: 0.40))
+        let fEnd = PoseFrame(timeMs: 1500, landmarks: pose(hy: 0.35))
+
+        let bridged = PoseAnalyzer.bridgeShortGaps(frames: [f0, f4, fEnd], sampledTimesMs: sampled)
+        XCTAssertEqual(bridged.map(\.timeMs), [0, 100, 200, 300, 400, 1500])
+        // Midpoint at 200ms should sit cleanly halfway between hip y 0.80 and 0.40 -> 0.60
+        XCTAssertEqual(bridged[2].hipCenter?.y ?? 0, 0.60, accuracy: 1e-6)
+    }
 }

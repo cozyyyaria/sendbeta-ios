@@ -52,7 +52,10 @@ final class PoseAnalyzer: @unchecked Sendable {
 
     private static let sampleIntervalMs = 100   // ~10 analysed frames per second of video
     private static let maxSamples = 150
-    private static let detectSize = CGSize(width: 480, height: 480)
+    /// 720px gives Vision enough detail to track climbers cleanly even in wide full-wall shots.
+    private static let detectSize = CGSize(width: 720, height: 720)
+    /// Maximum gap (ms) over which brief 1–4 frame occlusions are interpolated smoothly.
+    static let maxBridgeGapMs = 500
 
     private let asset: AVURLAsset
     /// Exact single frames (paused / scrubbed).
@@ -89,18 +92,22 @@ final class PoseAnalyzer: @unchecked Sendable {
         let time = CMTime(value: CMTimeValue(timeMs), timescale: 1000)
         guard let image = try? await exactGenerator.image(at: time).image else { return nil }
         if let lockedVisionBox {
-            let candidates = SingleClimberTracker.detectClimbers(in: image)
-            let tracked = SingleClimberTracker.trackLockedBox(previousVisionBox: lockedVisionBox, candidates: candidates)
-            if let locked = SingleClimberTracker.detectLockedPose(in: image, timeMs: timeMs, lockedVisionBox: tracked) {
+            if let locked = SingleClimberTracker.detectLockedPose(in: image, timeMs: timeMs, lockedVisionBox: lockedVisionBox) {
                 return locked
             }
+            if let matched = SingleClimberTracker.detectBestMatchingPose(in: image, timeMs: timeMs, nearVisionBox: lockedVisionBox) {
+                return matched
+            }
         }
-        return Self.detect(image, timeMs: timeMs)
+        return SingleClimberTracker.detectBestMatchingPose(in: image, timeMs: timeMs, nearVisionBox: nil)
     }
 
     /// Samples the whole clip (~10 frames per second, up to 150) to trace how the climber moved.
-    /// Locks onto a single climber via IoU + padded regionOfInterest so background climbers never hijack the skeleton.
-    /// [onPartial] delivers results as they come in so the skeleton shows up right away.
+    /// Uses a 3-tier tracking cascade so background climbers don't hijack the skeleton AND fast dynos,
+    /// wall-facing poses, or brief occlusions don't drop frames:
+    ///  1. Padded ROI locked onto the climber's predicted pose box.
+    ///  2. Full-frame Vision body pose filtered by proximity to the locked climber (immediately re-centers the box).
+    ///  3. Brief 1–4 frame dropout bridging across sampled timestamps.
     func analyzeClip(
         durationMs: Int,
         lockedBox: ClimberBox? = nil,
@@ -110,76 +117,140 @@ final class PoseAnalyzer: @unchecked Sendable {
     ) async throws -> ClipAnalysis {
         let samples = min(max(durationMs / Self.sampleIntervalMs, 8), Self.maxSamples)
         let step = Double(durationMs) / Double(samples)
-        let times = (0..<samples).map { CMTime(value: CMTimeValue(Double($0) * step), timescale: 1000) }
+        let sampledTimesMs = (0..<samples).map { Int((Double($0) * step).rounded()) }
+        let times = sampledTimesMs.map { CMTime(value: CMTimeValue($0), timescale: 1000) }
 
-        var frames: [PoseFrame] = []
+        var rawFrames: [PoseFrame] = []
         var done = 0
         var lastPartial = 0
+
         var currentVisionBox: CGRect? = lockedBox?.visionRect
+        var velocity = CGVector.zero
+        var missedStreak = 0
 
         for await result in clipGenerator.images(for: times) {
             try Task.checkCancellation()
             switch result {
             case .success(requestedTime: let requested, image: let image, actualTime: _):
                 let ms = Int((requested.seconds * 1000).rounded())
-                let candidates = SingleClimberTracker.detectClimbers(in: image)
-                if currentVisionBox == nil, !candidates.isEmpty {
-                    currentVisionBox = SingleClimberTracker.defaultClimber(from: candidates, routeHoldPoints: routeHoldPoints)?.visionRect
-                }
+                var detected: PoseFrame?
+
                 if let prevBox = currentVisionBox {
-                    let tracked = SingleClimberTracker.trackLockedBox(
-                        previousVisionBox: prevBox,
-                        candidates: candidates,
+                    // Predict next box with recent velocity so fast dynos stay inside the ROI
+                    let predicted = SingleClimberTracker.predictNextBox(previous: prevBox, velocity: velocity)
+                    let roiPad: CGFloat = missedStreak > 0 ? 0.40 : 0.28
+
+                    // Tier 1: Fast locked padded-ROI body pose
+                    let roiFrame = SingleClimberTracker.detectLockedPose(
+                        in: image,
+                        timeMs: ms,
+                        lockedVisionBox: predicted,
+                        pad: roiPad
+                    )
+
+                    if let roiFrame, roiFrame.landmarks.count >= 6 {
+                        detected = roiFrame
+                    } else {
+                        // Tier 2: Full-frame proximity-locked fallback (recovers wall-facing/extended moves)
+                        let searchRadius: CGFloat = missedStreak >= 3 ? 0.55 : 0.35
+                        let fullFrame = SingleClimberTracker.detectBestMatchingPose(
+                            in: image,
+                            timeMs: ms,
+                            nearVisionBox: predicted,
+                            maxCenterDistance: searchRadius,
+                            routeHoldPoints: routeHoldPoints
+                        )
+                        // Keep whichever found more joints
+                        if let fullFrame, fullFrame.landmarks.count >= (roiFrame?.landmarks.count ?? 0) {
+                            detected = fullFrame
+                        } else {
+                            detected = roiFrame
+                        }
+                    }
+                } else {
+                    // No lock yet: find best body matching route holds (or most confident climber)
+                    detected = SingleClimberTracker.detectBestMatchingPose(
+                        in: image,
+                        timeMs: ms,
+                        nearVisionBox: nil,
                         routeHoldPoints: routeHoldPoints
                     )
-                    currentVisionBox = tracked
-                    if let frame = SingleClimberTracker.detectLockedPose(in: image, timeMs: ms, lockedVisionBox: tracked) {
-                        frames.append(frame)
+                }
+
+                if let frame = detected {
+                    rawFrames.append(frame)
+                    missedStreak = 0
+                    // Update tracked box directly from the detected skeleton so we NEVER get stuck on a stale box
+                    if let newBox = SingleClimberTracker.visionBox(from: frame.landmarks) {
+                        if let prev = currentVisionBox {
+                            velocity = CGVector(
+                                dx: (newBox.midX - prev.midX) * 0.65,
+                                dy: (newBox.midY - prev.midY) * 0.65
+                            )
+                        }
+                        currentVisionBox = newBox
                     }
-                } else if let frame = Self.detect(image, timeMs: ms) {
-                    frames.append(frame)
+                } else {
+                    missedStreak += 1
+                    // Decay velocity while missed so predicted box doesn't drift off-screen
+                    velocity = CGVector(dx: velocity.dx * 0.4, dy: velocity.dy * 0.4)
                 }
             case .failure(requestedTime: _, error: _):
-                break // a frame that can't be decoded just counts as "no climber"
+                missedStreak += 1
             }
+
             done += 1
             await onProgress(done * 100 / samples)
-            if frames.count - lastPartial >= 5 {
-                lastPartial = frames.count
-                await onPartial(ClipAnalysis(sampledFrames: done, frames: frames))
+            if rawFrames.count - lastPartial >= 5 {
+                lastPartial = rawFrames.count
+                let partial = Self.bridgeShortGaps(frames: rawFrames, sampledTimesMs: Array(sampledTimesMs.prefix(done)))
+                await onPartial(ClipAnalysis(sampledFrames: done, frames: partial))
             }
         }
         try Task.checkCancellation()
-        return ClipAnalysis(sampledFrames: samples, frames: frames)
+        let bridged = Self.bridgeShortGaps(frames: rawFrames, sampledTimesMs: sampledTimesMs)
+        return ClipAnalysis(sampledFrames: samples, frames: bridged)
     }
 
-    /// Runs Vision on one upright frame. Vision's y axis points up, so it's flipped to match the screen.
-    private static func detect(_ image: CGImage, timeMs: Int) -> PoseFrame? {
-        let request = VNDetectHumanBodyPoseRequest()
-        let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            return nil
-        }
-        // Gyms are busy: when several people are found, keep the most complete, confident body
-        var best: PoseLandmarks = [:]
-        var bestScore: Float = 0
-        for observation in request.results ?? [] {
-            guard let points = try? observation.recognizedPoints(.all) else { continue }
-            var landmarks: PoseLandmarks = [:]
-            var score: Float = 0
-            for joint in PoseJoint.allCases {
-                guard let p = points[joint.visionName], p.confidence > 0.3 else { continue }
-                landmarks[joint] = NormPoint(x: Double(p.location.x), y: 1 - Double(p.location.y))
-                score += p.confidence
+    /// Interpolates isolated 1–4 frame dropouts (≤ `maxBridgeGapMs`) between two genuinely tracked frames
+    /// and fills missing individual joints from neighboring frames so the skeleton tracks smoothly without gaps.
+    static func bridgeShortGaps(frames: [PoseFrame], sampledTimesMs: [Int], maxGapMs: Int = maxBridgeGapMs) -> [PoseFrame] {
+        guard frames.count >= 2 else { return frames }
+        let sorted = frames.sorted { $0.timeMs < $1.timeMs }
+        var out: [PoseFrame] = []
+        out.reserveCapacity(sampledTimesMs.count)
+
+        for i in 0..<(sorted.count - 1) {
+            let a = sorted[i]
+            let b = sorted[i + 1]
+            out.append(a)
+
+            let span = b.timeMs - a.timeMs
+            guard span > 1, span <= maxGapMs else { continue }
+
+            // Insert interpolated frames at any missed sampled timestamps strictly between a and b
+            for tMs in sampledTimesMs where tMs > a.timeMs && tMs < b.timeMs {
+                let frac = Double(tMs - a.timeMs) / Double(span)
+                var lm: PoseLandmarks = [:]
+                for joint in Set(a.landmarks.keys).union(b.landmarks.keys) {
+                    switch (a.landmarks[joint], b.landmarks[joint]) {
+                    case let (pa?, pb?):
+                        lm[joint] = NormPoint(x: pa.x + (pb.x - pa.x) * frac, y: pa.y + (pb.y - pa.y) * frac)
+                    case let (pa?, nil):
+                        lm[joint] = pa
+                    case let (nil, pb?):
+                        lm[joint] = pb
+                    default:
+                        break
+                    }
+                }
+                if lm.count >= SingleClimberTracker.minJointCount {
+                    out.append(PoseFrame(timeMs: tMs, landmarks: lm))
+                }
             }
-            if score > bestScore {
-                bestScore = score
-                best = landmarks
-            }
         }
-        return best.count >= 6 ? PoseFrame(timeMs: timeMs, landmarks: best) : nil
+        out.append(sorted.last!)
+        return out
     }
 }
 

@@ -411,10 +411,10 @@ final class AnalyzerModel {
         }
     }
 
-    /// Precise skeleton for the exact paused frame.
+    /// Precise skeleton for the exact paused frame (uses the tracked skeleton box at `ms`, not stale frame 1).
     func analyzeCurrentFrame(at ms: Int) {
         guard analysisDone, let analyzer else { return } // clip pass still running
-        let box = lockedClimber?.visionRect
+        let box = clip?.pose(at: ms).flatMap { SingleClimberTracker.visionBox(from: $0) } ?? lockedClimber?.visionRect
         frameTask?.cancel()
         frameTask = Task {
             let frame = await analyzer.analyzeFrame(timeMs: ms, lockedVisionBox: box)
