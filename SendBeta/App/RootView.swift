@@ -2,7 +2,7 @@ import SwiftUI
 import SwiftData
 
 enum AppTab: Hashable {
-    case home, routes, capture, gyms
+    case home, routes, capture, training, social, gyms
 }
 
 /// Shared navigation state (which tab is showing), so screens can switch tabs.
@@ -23,6 +23,8 @@ enum AppRoute: Hashable {
     case compare(Route)
     case sessions
     case stats(StatKind)
+    case wallScanner
+    case wallScannerForRoute(Route)
     case about
 
     @MainActor @ViewBuilder
@@ -48,6 +50,10 @@ enum AppRoute: Hashable {
             SessionsView()
         case .stats(let kind):
             StatListView(kind: kind)
+        case .wallScanner:
+            WallScannerView()
+        case .wallScannerForRoute(let route):
+            WallScannerView(targetRoute: route)
         case .about:
             AboutView()
         }
@@ -78,6 +84,14 @@ struct RootView: View {
             NavigationStack { CaptureView(route: nil).appDestinations() }
                 .tabItem { Label("Capture", systemImage: "video.fill") }
                 .tag(AppTab.capture)
+
+            NavigationStack { TrainingView().appDestinations() }
+                .tabItem { Label("Training", systemImage: "timer") }
+                .tag(AppTab.training)
+
+            NavigationStack { SocialFeedView().appDestinations() }
+                .tabItem { Label("Community", systemImage: "person.2.fill") }
+                .tag(AppTab.social)
 
             NavigationStack { GymsMapView(focusGym: nil).appDestinations() }
                 .tabItem { Label("Gyms", systemImage: "map.fill") }

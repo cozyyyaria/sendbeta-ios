@@ -14,6 +14,9 @@ struct ClipInsights: Equatable, Sendable {
     var rests: [ClosedRange<Int>]
     /// When a sudden drop of the hips started (the climber came off), if one was found.
     var fallTimeMs: Int?
+    /// Verified fall gated on all 3 conditions within ~0.5–0.65s:
+    /// simultaneous 4-limb detachment, sustained downward hip acceleration, and mat-zone termination.
+    var verifiedFallTimeMs: Int?
     /// Where the hips were just before that drop.
     var fallPoint: NormPoint?
     /// Fraction of sampled frames where a body was found.
@@ -30,12 +33,13 @@ struct ClipInsights: Equatable, Sendable {
     var longestRestMs: Int { rests.map { $0.upperBound - $0.lowerBound }.max() ?? 0 }
 
     init(timeOnWallMs: Int, hipRise: Double, highPoint: Double, rests: [ClosedRange<Int>],
-         fallTimeMs: Int?, fallPoint: NormPoint?, coverage: Double) {
+         fallTimeMs: Int?, verifiedFallTimeMs: Int? = nil, fallPoint: NormPoint?, coverage: Double) {
         self.timeOnWallMs = timeOnWallMs
         self.hipRise = hipRise
         self.highPoint = highPoint
         self.rests = rests
         self.fallTimeMs = fallTimeMs
+        self.verifiedFallTimeMs = verifiedFallTimeMs ?? fallTimeMs
         self.fallPoint = fallPoint
         self.coverage = coverage
     }
@@ -47,9 +51,13 @@ struct ClipInsights: Equatable, Sendable {
         timeOnWallMs = max(last.timeMs - first.timeMs, 0)
         coverage = Double(frames.count) / Double(max(sampledFrames, 1))
 
+        let verified = ContextualCoachingReport.detectVerifiedFall(frames: frames)
+        verifiedFallTimeMs = verified.fallTimeMs
         let fall = Self.detectFall(hips)
         fallTimeMs = fall?.t
-        fallPoint = fall?.p
+        fallPoint = verified.fallTimeMs.flatMap { t in
+            hips.min(by: { abs($0.t - t) < abs($1.t - t) })?.p
+        } ?? fall?.p
 
         // High point and rise only count the climb up to the fall (not the drop afterwards).
         let climbFrames = fall.map { f in frames.filter { $0.timeMs <= f.t } } ?? frames

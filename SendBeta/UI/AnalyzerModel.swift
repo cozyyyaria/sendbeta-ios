@@ -41,6 +41,15 @@ final class AnalyzerModel {
     var insights: ClipInsights?
     /// Moves and efficiency read from the skeleton (flags, straight arms, quiet feet…).
     var technique: TechniqueReport?
+    /// Contextual 3-layer climbing coaching report (idle bent-arm time, context-aware CoM, verified fall).
+    var coaching: ContextualCoachingReport?
+    /// Climbers detected on frame 1 so the user can tap to lock onto a single target climber.
+    var detectedClimbers: [ClimberBox] = []
+    var lockedClimber: ClimberBox?
+    /// Wall holds auto-detected from frame 1 of the climbing video.
+    var detectedWallHolds: [ScannedHold] = []
+    var detectedWallImage: UIImage?
+    var showDetectedHolds = true
     /// Set by the view: lets a saved attempt keep its analysis results without a Save tap.
     @ObservationIgnored var context: ModelContext?
     /// Route whose photo moves can be linked to this video (the saved attempt's, or the preselected one).
@@ -142,6 +151,11 @@ final class AnalyzerModel {
         clip = nil
         insights = nil
         technique = nil
+        coaching = nil
+        detectedClimbers = []
+        lockedClimber = nil
+        detectedWallHolds = []
+        detectedWallImage = nil
         autoFallMarkerID = nil
         exactPose = nil
         analysisDone = false
@@ -309,17 +323,68 @@ final class AnalyzerModel {
 
     // MARK: Pose analysis
 
-    /// Runs Vision pose detection over the clip, then draws the hip path + skeleton.
-    private func runAnalysis(url: URL, durationMs: Int) {
+    /// Route hold points (normalized 0…1) used to pick the default climber on frame 1.
+    private var routeHoldPoints: [NormPoint] {
+        if let route = linkRoute {
+            let payload = RouteBetaPayload.decode(route.betaSequenceJSON)
+            if !payload.holds.isEmpty {
+                return payload.holds.map { NormPoint(x: $0.x, y: $0.y) }
+            }
+            let marks = RouteMarks.fromJSON(route.photoMarks).map(\.point)
+            if !marks.isEmpty { return marks }
+        }
+        return detectedWallHolds.filter(\.inActiveRoute).map { NormPoint(x: $0.x, y: $0.y) }
+    }
+
+    /// Re-runs pose tracking locked onto a specific climber tapped by the user.
+    func lockClimber(_ box: ClimberBox) {
+        guard let url = videoURL, durationMs > 0 else { return }
+        lockedClimber = box
+        analysisTask?.cancel()
+        frameTask?.cancel()
+        clip = nil
+        insights = nil
+        technique = nil
+        coaching = nil
+        exactPose = nil
+        analysisDone = false
+        runAnalysis(url: url, durationMs: durationMs, prelocked: box)
+        Toast.show("Locked onto climber")
+    }
+
+    /// Runs Vision pose detection over the clip, locked onto a single climber via IoU + padded ROI.
+    private func runAnalysis(url: URL, durationMs: Int, prelocked: ClimberBox? = nil) {
         let analyzer = PoseAnalyzer(url: url)
         self.analyzer = analyzer
         badge = "Analyzing pose…"
         analysisProgress = 0
         summary = "Detecting the climber's body in each frame…"
+        let holds = routeHoldPoints
         analysisTask = Task {
             do {
+                // Auto-detect wall holds from frame 1 of the video so holds are visible right on the video
+                // and help pick the right climber in crowded gyms.
+                if detectedWallHolds.isEmpty, let wallScan = await AutoWallDetector.detectFromVideoFirstFrame(url: url) {
+                    detectedWallImage = wallScan.image
+                    detectedWallHolds = wallScan.result.holds
+                }
+                let effectiveHolds = holds.isEmpty ? detectedWallHolds.filter(\.inActiveRoute).map { NormPoint(x: $0.x, y: $0.y) } : holds
+
+                let targetBox: ClimberBox?
+                if let prelocked {
+                    targetBox = prelocked
+                } else {
+                    let candidates = await analyzer.detectClimbersOnFirstFrame()
+                    detectedClimbers = candidates
+                    let picked = SingleClimberTracker.defaultClimber(from: candidates, routeHoldPoints: effectiveHolds)
+                    lockedClimber = picked
+                    targetBox = picked
+                }
+
                 let result = try await analyzer.analyzeClip(
                     durationMs: durationMs,
+                    lockedBox: targetBox,
+                    routeHoldPoints: effectiveHolds,
                     onProgress: { [weak self] pct in self?.analysisProgress = Double(pct) / 100 },
                     onPartial: { [weak self] partial in self?.clip = partial } // skeleton shows up right away
                 )
@@ -328,14 +393,16 @@ final class AnalyzerModel {
                 insights = result.insights
                 let aspect = presentationSize.height > 0 ? presentationSize.width / presentationSize.height : 9.0 / 16
                 technique = TechniqueReport(frames: result.smoothed, aspect: aspect)
+                coaching = ContextualCoachingReport.analyze(frames: result.smoothed, aspect: aspect)
                 analysisDone = true
                 applyAnalysisResults()
                 badge = result.frames.isEmpty ? "No climber detected"
-                    : "Pose tracked · \(result.frames.count)/\(result.sampledFrames) frames"
+                    : (targetBox != nil ? "Locked · \(result.frames.count)/\(result.sampledFrames) frames"
+                                        : "Pose tracked · \(result.frames.count)/\(result.sampledFrames) frames")
                 summary = result.summary(durationMs: durationMs)
                 if !isPlaying && !isScrubbing { analyzeCurrentFrame(at: Int(positionMs)) }
             } catch is CancellationError {
-                // a new video was loaded
+                // a new video was loaded or climber selection changed
             } catch {
                 analysisProgress = nil
                 badge = "Pose analysis unavailable"
@@ -347,9 +414,10 @@ final class AnalyzerModel {
     /// Precise skeleton for the exact paused frame.
     func analyzeCurrentFrame(at ms: Int) {
         guard analysisDone, let analyzer else { return } // clip pass still running
+        let box = lockedClimber?.visionRect
         frameTask?.cancel()
         frameTask = Task {
-            let frame = await analyzer.analyzeFrame(timeMs: ms)
+            let frame = await analyzer.analyzeFrame(timeMs: ms, lockedVisionBox: box)
             // Only if still paused there: playing, scrubbing or jumping cancels this task
             guard !Task.isCancelled, !isPlaying, !isScrubbing, let frame else { return }
             exactPose = frame.landmarks
@@ -470,6 +538,13 @@ final class AnalyzerModel {
             attempt.hipPath = clip?.hipTrack.toJSON()
             try? ctx.save()
         }
+        // If this route has no wall photo yet, auto-attach frame 1 + auto-detected holds from the video
+        if route.photoFileName == nil, let wallImage = detectedWallImage, !detectedWallHolds.isEmpty {
+            let active = detectedWallHolds.filter(\.inActiveRoute)
+            let spatial = RouteSpatialAnalyzer.analyze(holds: active)
+            let steps = RouteSpatialAnalyzer.suggestedSteps(from: spatial)
+            _ = await DataStore.applyScannedPhoto(wallImage, holds: detectedWallHolds, steps: steps, on: route, in: ctx)
+        }
         savedAttempt = attempt
         markersChanged = false
         Toast.show("Attempt saved to \(route.name)")
@@ -497,9 +572,11 @@ final class AnalyzerModel {
         }
     }
 
-    /// Adds a Fall marker at the detected drop, unless there's already one or the climber topped out first.
+    /// Adds a Fall marker at the verified fall (gated on all 3 conditions: 4-limb detachment,
+    /// sustained downward hip acceleration, and mat-zone termination).
     private func addAutoFallMarker(_ insights: ClipInsights) -> Bool {
-        guard let time = insights.fallTimeMs, let point = insights.fallPoint,
+        guard let time = coaching?.fallCheck.fallTimeMs ?? insights.verifiedFallTimeMs,
+              let point = insights.fallPoint,
               !markers.contains(where: { $0.type == .fall }) else { return false }
         if let top = markers.first(where: { $0.type == .top }), top.timeMs <= time { return false }
         let id = (markers.map(\.id).max() ?? 0) + 1

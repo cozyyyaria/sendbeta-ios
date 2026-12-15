@@ -2,10 +2,11 @@ import AVFoundation
 import Vision
 import UIKit
 
-/// Tripod mode: the phone watches the wall and records by itself. Recording starts once a
-/// climber's body has been seen for a moment, and stops a few seconds after they leave the frame.
-/// Frames come from one AVCaptureVideoDataOutput: Vision checks a few of them per second for a
-/// body, and every frame goes to an AVAssetWriter while recording.
+/// Tripod mode: the phone watches the wall and records by itself.
+/// - In **Single Clip** mode: recording starts once a climber is seen and stops when they leave the frame.
+/// - In **Continuous Session** mode: keeps filming attempt after attempt all session long—automatically
+///   cutting and saving each attempt to the database the moment you **fall** or **send** (or step off),
+///   then cooling down briefly and re-arming for your next go.
 final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOutputSampleBufferDelegate,
                             AVCaptureAudioDataOutputSampleBufferDelegate {
 
@@ -17,12 +18,17 @@ final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
         case watching           // waiting for a climber
         case recording(Date)
         case finishing
+        case cooldown(Int)      // brief pause between auto-logged attempts in Continuous Session mode
     }
 
     /// Called on the main actor.
     var onPhase: (@MainActor (Phase) -> Void)?
     var onBodySeen: (@MainActor (Bool) -> Void)?
+    var onLiveBanner: (@MainActor (String?) -> Void)?
+    /// Single-clip completion callback (used when `continuousSession == false`).
     var onFinished: (@MainActor (URL?) -> Void)?
+    /// Continuous-session completion callback: emits each attempt clip + detected outcome (`.sent` / `.fell`).
+    var onClipCompleted: (@MainActor (TripodCompletedClip) -> Void)?
 
     let session = AVCaptureSession()
 
@@ -31,12 +37,14 @@ final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
     static let startAfterMs = 600              // body seen this long → start recording
     static let stopAfterMs = 2500              // body gone this long → stop
     static let maxDurationMs = 180_000         // never record more than 3 minutes
+    static let sessionCooldownSec = 3          // seconds before re-arming after an auto-logged attempt
 
     // Everything below is only touched on [queue]
     private let queue = DispatchQueue(label: "sendbeta.tripod")
     private let videoOutput = AVCaptureVideoDataOutput()
     private let audioOutput = AVCaptureAudioDataOutput()
     private var autoMode = false
+    private var continuousSession = false
     private var phase: Phase = .setup
     private var lastDetect = CMTime.zero
     private var bodySince: CMTime?
@@ -47,6 +55,9 @@ final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
     private var startTime: CMTime?
     private var lastVideoTime: CMTime = .zero
     private var outputURL: URL?
+    private var clipSequence = 0
+    private var detector = TripodAttemptDetector()
+    private var lastBannerText: String?
     private let bodyRequest = VNDetectHumanBodyPoseRequest()
 
     // MARK: Setup
@@ -84,9 +95,23 @@ final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
         }
     }
 
+    func setContinuousSession(_ enabled: Bool) {
+        queue.async { [self] in
+            continuousSession = enabled
+        }
+    }
+
+    func setFinishHoldTarget(_ point: NormPoint?) {
+        queue.async { [self] in
+            detector.finishHoldTarget = point
+        }
+    }
+
     func stopSession() {
         queue.async { [self] in
-            if writer != nil { finishRecording() }
+            autoMode = false
+            continuousSession = false
+            if writer != nil { finishRecording(reason: .manualStop, continueSession: false) }
             session.stopRunning()
         }
     }
@@ -113,9 +138,23 @@ final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
         queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.countdownTick(left - 1) }
     }
 
+    private func cooldownTick(_ left: Int) {
+        guard autoMode, continuousSession, writer == nil else { return }
+        if left <= 0 {
+            bodySince = nil
+            lastBodySeen = nil
+            publishBanner(nil)
+            publish(.watching)
+            return
+        }
+        publish(.cooldown(left))
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.cooldownTick(left - 1) }
+    }
+
     func disarm() {
         queue.async { [self] in
             autoMode = false
+            publishBanner(nil)
             if writer == nil { publish(.idle) }
         }
     }
@@ -124,8 +163,13 @@ final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
     func toggleManual() {
         queue.async { [self] in
             if writer != nil {
-                autoMode = false
-                finishRecording()
+                if continuousSession {
+                    // In continuous session mode, manual stop finishes this attempt and returns to watching
+                    finishRecording(reason: .manualStop, continueSession: autoMode)
+                } else {
+                    autoMode = false
+                    finishRecording(reason: .manualStop, continueSession: false)
+                }
             } else {
                 startRecording(at: lastVideoTime)
             }
@@ -148,19 +192,41 @@ final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
                 startTime = time
             }
             if videoInput.isReadyForMoreMediaData { videoInput.append(sampleBuffer) }
-            if let startTime, ms(time - startTime) >= Self.maxDurationMs { finishRecording() }
+            if let startTime, ms(time - startTime) >= Self.maxDurationMs {
+                finishRecording(reason: .maxDuration, continueSession: autoMode && continuousSession)
+                return
+            }
         }
 
         guard ms(time - lastDetect) >= Self.detectIntervalMs,
               let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastDetect = time
-        let seen = detectBody(pixels)
+
+        let elapsedMs = startTime.map { max(0, ms(time - $0)) } ?? 0
+        let poseFrame = detectPose(pixels, timeMs: elapsedMs)
+        let seen = poseFrame != nil
         Task { @MainActor [onBodySeen] in onBodySeen?(seen) }
+
         if seen {
             lastBodySeen = time
             if bodySince == nil { bodySince = time }
         } else {
             bodySince = nil
+        }
+
+        // Feed live pose frames into the fall/send detector while recording
+        if case .recording = phase, let poseFrame {
+            if let stopReason = detector.ingest(poseFrame), continuousSession {
+                finishRecording(reason: stopReason, continueSession: autoMode)
+                return
+            }
+            if continuousSession {
+                if detector.sendConfirmedAtMs != nil {
+                    publishBanner("Send detected ✓ — finishing clip…")
+                } else if detector.fallDetectedAtMs != nil {
+                    publishBanner("Fall detected — saving attempt…")
+                }
+            }
         }
 
         guard autoMode else { return }
@@ -169,28 +235,46 @@ final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
             if let since = bodySince, ms(time - since) >= Self.startAfterMs { startRecording(at: time) }
         case .recording:
             let gone = lastBodySeen.map { ms(time - $0) } ?? Int.max
-            if gone >= Self.stopAfterMs { finishRecording() }
+            if gone >= Self.stopAfterMs {
+                finishRecording(reason: .climberLeftFrame, continueSession: continuousSession)
+            }
         default:
             break
         }
     }
 
-    private func detectBody(_ pixels: CVPixelBuffer) -> Bool {
-        // Frames are already rotated to portrait by the connection
+    /// Runs Vision Body Pose on one upright live camera frame and returns the most complete body's `PoseFrame`.
+    private func detectPose(_ pixels: CVPixelBuffer, timeMs: Int) -> PoseFrame? {
         let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up)
         guard (try? handler.perform([bodyRequest])) != nil,
-              let observations = bodyRequest.results else { return false }
-        return observations.contains { obs in
-            let points = (try? obs.recognizedPoints(.all)) ?? [:]
-            return points.values.filter { $0.confidence > 0.3 }.count >= 6
+              let observations = bodyRequest.results else { return nil }
+
+        var best: PoseLandmarks = [:]
+        var bestScore: Float = 0
+        for obs in observations {
+            guard let points = try? obs.recognizedPoints(.all) else { continue }
+            var landmarks: PoseLandmarks = [:]
+            var score: Float = 0
+            for joint in PoseJoint.allCases {
+                guard let p = points[joint.visionName], p.confidence > 0.3 else { continue }
+                landmarks[joint] = NormPoint(x: Double(p.location.x), y: 1 - Double(p.location.y))
+                score += p.confidence
+            }
+            if score > bestScore {
+                bestScore = score
+                best = landmarks
+            }
         }
+        return best.count >= 6 ? PoseFrame(timeMs: timeMs, landmarks: best) : nil
     }
 
     // MARK: Writing
 
     private func startRecording(at time: CMTime) {
         guard writer == nil else { return }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tripod_\(Int(Date().timeIntervalSince1970)).mov")
+        clipSequence += 1
+        let stamp = Int(Date().timeIntervalSince1970 * 1000)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tripod_\(stamp)_\(clipSequence).mov")
         try? FileManager.default.removeItem(at: url)
         guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return }
         let settings = videoOutput.recommendedVideoSettingsForAssetWriter(writingTo: .mov)
@@ -212,14 +296,26 @@ final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
         startTime = nil
         outputURL = url
         lastBodySeen = time
+        detector.reset()
+        publishBanner(nil)
         publish(.recording(Date()))
         Task { @MainActor in UINotificationFeedbackGenerator().notificationOccurred(.success) }
     }
 
-    private func finishRecording() {
+    private func finishRecording(reason: TripodStopReason, continueSession: Bool) {
         guard let writer, let url = outputURL else { return }
         publish(.finishing)
         let hadFrames = startTime != nil
+        let durationMs = startTime.map { max(0, ms(lastVideoTime - $0)) } ?? 0
+        let finalVerdict = detector.finalizeOutcome(reason: reason)
+        let highPoint = detector.highPoint
+        let fallTimeMs = finalVerdict.outcome == .fell ? detector.fallDetectedAtMs : nil
+        let fallPoint = finalVerdict.outcome == .fell ? detector.fallPoint : nil
+        let topTimeMs = finalVerdict.outcome == .sent ? detector.sendConfirmedAtMs : nil
+        let topPoint = finalVerdict.outcome == .sent ? detector.sendPoint : nil
+        let hipTrackJSON = detector.hipTrackJSON()
+        let isContinuous = continuousSession
+
         videoInput?.markAsFinished()
         audioInput?.markAsFinished()
         self.writer = nil
@@ -227,11 +323,46 @@ final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
         audioInput = nil
         startTime = nil
         outputURL = nil
-        autoMode = false
+        detector.reset()
+        if !continueSession { autoMode = false }
+
         writer.finishWriting { [weak self] in
             let ok = writer.status == .completed && hadFrames
             if !ok { try? FileManager.default.removeItem(at: url) }
-            Task { @MainActor [weak self] in self?.onFinished?(ok ? url : nil) }
+
+            if isContinuous {
+                if ok {
+                    let clip = TripodCompletedClip(
+                        url: url,
+                        durationMs: durationMs,
+                        outcome: finalVerdict.outcome,
+                        stopReason: finalVerdict.reason,
+                        highPoint: highPoint,
+                        fallTimeMs: fallTimeMs,
+                        fallPoint: fallPoint,
+                        topTimeMs: topTimeMs,
+                        topPoint: topPoint,
+                        hipTrackJSON: hipTrackJSON
+                    )
+                    Task { @MainActor [weak self] in
+                        UINotificationFeedbackGenerator().notificationOccurred(
+                            clip.outcome == .sent ? .success : .warning
+                        )
+                        self?.onClipCompleted?(clip)
+                    }
+                }
+                self?.queue.async { [weak self] in
+                    guard let self else { return }
+                    if continueSession && self.autoMode && self.continuousSession {
+                        self.cooldownTick(Self.sessionCooldownSec)
+                    } else {
+                        self.publishBanner(nil)
+                        self.publish(.idle)
+                    }
+                }
+            } else {
+                Task { @MainActor [weak self] in self?.onFinished?(ok ? url : nil) }
+            }
         }
     }
 
@@ -240,6 +371,12 @@ final class TripodRecorder: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
     private func publish(_ phase: Phase) {
         self.phase = phase
         Task { @MainActor [onPhase] in onPhase?(phase) }
+    }
+
+    private func publishBanner(_ text: String?) {
+        guard text != lastBannerText else { return }
+        lastBannerText = text
+        Task { @MainActor [onLiveBanner] in onLiveBanner?(text) }
     }
 
     private func ms(_ t: CMTime) -> Int {

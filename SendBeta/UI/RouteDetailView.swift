@@ -15,6 +15,10 @@ struct RouteDetailView: View {
     @State private var showQuickLog = false
     @State private var editingAttempt: Attempt?
     @State private var deletingAttempt: Attempt?
+    @State private var attachingAttempt: Attempt?
+    @State private var attachVideoItem: PhotosPickerItem?
+    @State private var showAttachVideoPicker = false
+    @State private var attachingVideo = false
 
     // Route photo
     @State private var photo: UIImage?
@@ -24,6 +28,7 @@ struct RouteDetailView: View {
     @State private var libraryItem: PhotosPickerItem?
     @State private var pendingReplace: PhotoSource?
     @State private var confirmRemovePhoto = false
+    @State private var detectingHolds = false
 
     private enum PhotoSource { case camera, library }
 
@@ -40,12 +45,14 @@ struct RouteDetailView: View {
     }
 
     private var marks: [RouteMark] { RouteMarks.fromJSON(route.photoMarks) }
+    private var betaPayload: RouteBetaPayload { RouteBetaPayload.decode(route.betaSequenceJSON) }
     private var attempts: [Attempt] { route.sortedAttempts }
 
     private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 banner
+                quickTickCard
                 notesCard
                 photoCard
                 actions
@@ -105,9 +112,10 @@ struct RouteDetailView: View {
         .confirmationDialog(route.photoFileName == nil ? "Add a route photo" : "Route photo",
                             isPresented: $showPhotoOptions, titleVisibility: .visible) {
             if CameraPicker.isAvailable {
-                Button("Take a photo") { choose(.camera) }
+                Button("Take photo (auto-detect holds)") { choose(.camera) }
             }
-            Button("Choose from library") { choose(.library) }
+            Button("Choose from library (auto-detect holds)") { choose(.library) }
+            Button("Open Wall Scanner") { pushed = .wallScannerForRoute(route) }
             if route.photoFileName != nil {
                 Button("Remove photo", role: .destructive) { confirmRemovePhoto = true }
             }
@@ -127,6 +135,22 @@ struct RouteDetailView: View {
             Text("Its markers are removed too.")
         }
         .photosPicker(isPresented: $showLibrary, selection: $libraryItem, matching: .images)
+        .photosPicker(isPresented: $showAttachVideoPicker, selection: $attachVideoItem, matching: .videos)
+        .onChange(of: attachVideoItem) { _, item in
+            guard let item, let target = attachingAttempt else { return }
+            attachingVideo = true
+            Task {
+                if let url = await PickedMovie.load(item, progress: { _ in }),
+                   await DataStore.attachVideo(from: url, to: target, in: ctx) {
+                    Toast.show("Video attached to attempt")
+                } else {
+                    Toast.show("Couldn't attach that video")
+                }
+                attachingVideo = false
+                attachingAttempt = nil
+                attachVideoItem = nil
+            }
+        }
         .onChange(of: libraryItem) { _, item in
             guard let item else { return }
             Task {
@@ -214,6 +238,35 @@ struct RouteDetailView: View {
         .padding(.top, 8)
     }
 
+    private var quickTickCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Eyebrow("Quick tick (no video needed)")
+            HStack(spacing: 8) {
+                Button {
+                    DataStore.logQuickTick(on: route, outcome: .attempt, in: ctx)
+                } label: {
+                    Label("+1 Tick", systemImage: "plus.circle.fill")
+                }
+                .buttonStyle(OutlineButtonStyle(compact: true))
+
+                Button {
+                    DataStore.logQuickTick(on: route, outcome: .send, in: ctx)
+                } label: {
+                    Label("Send", systemImage: "checkmark.circle.fill")
+                }
+                .buttonStyle(PrimaryButtonStyle(compact: true))
+
+                Button {
+                    DataStore.logQuickTick(on: route, outcome: .flash, in: ctx)
+                } label: {
+                    Label("Flash", systemImage: "bolt.fill")
+                }
+                .buttonStyle(DarkButtonStyle(compact: true))
+            }
+        }
+        .card()
+    }
+
     private var notesCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             Eyebrow("Personal beta")
@@ -226,7 +279,7 @@ struct RouteDetailView: View {
     }
 
     private var photoTitle: String {
-        let moves = marks.filter { $0.kind.isMove }.count
+        let moves = betaPayload.steps.count + marks.filter { $0.kind.isMove }.count
         if route.photoFileName == nil { return "Wall & beta" }
         switch moves {
         case 0: return "Wall & beta · tap to mark your moves"
@@ -237,31 +290,74 @@ struct RouteDetailView: View {
 
     private var photoCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(photoTitle).font(.headline).foregroundStyle(Color.ink)
+            HStack {
+                Text(photoTitle).font(.headline).foregroundStyle(Color.ink)
+                Spacer()
+                if detectingHolds {
+                    HStack(spacing: 6) {
+                        ProgressView().scaleEffect(0.75)
+                        Text("Detecting holds…").font(.caption.weight(.semibold)).foregroundStyle(Color.sbGreen)
+                    }
+                }
+            }
             if route.photoFileName != nil {
-                RoutePhotoCanvas(image: photo, marks: marks, compact: true)
+                RoutePhotoCanvas(image: photo, marks: marks, betaPayload: betaPayload, compact: true)
                     .frame(height: 260)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .contentShape(Rectangle())
                     .onTapGesture { pushed = .photoEditor(route) }
-                HStack(spacing: 10) {
+                if !betaPayload.steps.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(betaPayload.steps.sorted { $0.stepNumber < $1.stepNumber }) { step in
+                                VStack(spacing: 4) {
+                                    if let crop = MediaFiles.loadHoldCrop(step.closeUpFileName) {
+                                        Image(uiImage: crop)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 52, height: 52)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                    Text(step.shortBadge)
+                                        .font(.caption2.weight(.heavy))
+                                        .foregroundStyle(step.limb.textColor)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(step.limb.badgeColor, in: Capsule())
+                                    Text(step.gripType.rawValue)
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.muted)
+                                }
+                            }
+                        }
+                    }
+                }
+                HStack(spacing: 8) {
                     Button {
                         pushed = .photoEditor(route)
                     } label: {
-                        Label(marks.isEmpty ? "Mark beta" : "Edit beta", systemImage: "pencil")
+                        Label(marks.isEmpty && betaPayload.steps.isEmpty ? "Mark beta" : "Edit beta", systemImage: "pencil")
                     }
                     .buttonStyle(PrimaryButtonStyle(compact: true))
                     Button {
-                        showPhotoOptions = true
+                        pushed = .wallScannerForRoute(route)
                     } label: {
-                        Label("Replace photo", systemImage: "camera")
+                        Label("Re-scan", systemImage: "camera.viewfinder")
                     }
                     .buttonStyle(OutlineButtonStyle(compact: true))
+                    Button {
+                        showPhotoOptions = true
+                    } label: {
+                        Image(systemName: "camera")
+                    }
+                    .buttonStyle(OutlineButtonStyle(compact: true))
+                    .frame(width: 48)
+                    .accessibilityLabel("Replace photo")
                 }
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "photo.on.rectangle.angled").font(.largeTitle).foregroundStyle(Color.muted)
-                    Text("Snap the wall, then number your hand and foot moves on it.")
+                    Text("Snap or pick the wall — SendBeta automatically detects holds and groups them by color.")
                         .font(.subheadline)
                         .foregroundStyle(Color.muted)
                         .multilineTextAlignment(.center)
@@ -272,9 +368,10 @@ struct RouteDetailView: View {
                 Button {
                     showPhotoOptions = true
                 } label: {
-                    Label("Add a photo", systemImage: "camera")
+                    Label(detectingHolds ? "Auto-detecting holds…" : "Add wall photo", systemImage: "camera")
                 }
                 .buttonStyle(PrimaryButtonStyle(compact: true))
+                .disabled(detectingHolds)
             }
         }
         .card()
@@ -310,14 +407,38 @@ struct RouteDetailView: View {
             }
             ForEach(Array(attempts.enumerated()), id: \.element.persistentModelID) { index, attempt in
                 let number = attempts.count - index // newest first
-                Button {
-                    pushed = .analyzerSaved(attempt)
-                } label: {
-                    AttemptRow(number: number, attempt: attempt,
-                               isFirstSend: route.sendStats.sentOnAttempt == number)
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        pushed = .analyzerSaved(attempt)
+                    } label: {
+                        AttemptRow(number: number, attempt: attempt,
+                                   isFirstSend: route.sendStats.sentOnAttempt == number)
+                    }
+                    .buttonStyle(.plain)
+                    if attempt.videoFileName == nil {
+                        Button {
+                            attachingAttempt = attempt
+                            showAttachVideoPicker = true
+                        } label: {
+                            Label(attachingVideo && attachingAttempt?.persistentModelID == attempt.persistentModelID ? "Attaching video…" : "Attach Video", systemImage: "video.badge.plus")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color.ink)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.paper, in: Capsule())
+                                .overlay(Capsule().stroke(Color.line, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(attachingVideo)
+                    }
                 }
-                .buttonStyle(.plain)
                 .contextMenu {
+                    if attempt.videoFileName == nil {
+                        Button {
+                            attachingAttempt = attempt
+                            showAttachVideoPicker = true
+                        } label: { Label("Attach Video", systemImage: "video.badge.plus") }
+                    }
                     Button { editingAttempt = attempt } label: { Label("Edit", systemImage: "pencil") }
                     Button(role: .destructive) { deletingAttempt = attempt } label: { Label("Delete", systemImage: "trash") }
                 }
@@ -347,8 +468,16 @@ struct RouteDetailView: View {
     }
 
     private func savePhoto(_ image: UIImage) async {
-        let ok = await DataStore.setPhoto(image, on: route, in: ctx)
-        Toast.show(ok ? "Photo added. Tap it to mark your beta." : "Couldn't read that image")
+        detectingHolds = true
+        let res = await DataStore.setPhotoWithAutoDetect(image, on: route, in: ctx)
+        detectingHolds = false
+        if !res.saved {
+            Toast.show("Couldn't read that image")
+        } else if res.activeCount > 0 {
+            Toast.show("Photo added · Auto-detected \(res.activeCount) holds (\(res.totalDetected) total)")
+        } else {
+            Toast.show("Photo added. Tap it to mark your beta.")
+        }
     }
 }
 
@@ -373,7 +502,8 @@ private struct AttemptRow: View {
                 Text(meta).font(.caption).foregroundStyle(Color.muted)
             }
             Spacer()
-            Text(attempt.sent ? (isFirstSend && number == 1 ? "Flash ⚡" : isFirstSend ? "Sent!" : "Sent") : String((attempt.note.isEmpty ? "Fell" : attempt.note).prefix(18)))
+            Text(attempt.sent ? ((attempt.isFlash || (isFirstSend && number == 1)) ? "Flash ⚡" : isFirstSend ? "Sent!" : "Sent")
+                 : attempt.fellAtMove.map { "Fell · M\($0)" } ?? String((attempt.note.isEmpty ? "Fell" : attempt.note).prefix(18)))
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(attempt.sent ? Color.sbGreen : Color.coral)
                 .lineLimit(1)

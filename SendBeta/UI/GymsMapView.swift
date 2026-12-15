@@ -64,6 +64,7 @@ struct GymsMapView: View {
 
     @Environment(\.modelContext) private var ctx
     @Query(sort: \Gym.sortOrder) private var gyms: [Gym]
+    @Query private var profiles: [ClimberProfile]
     @State private var position: MapCameraPosition = .automatic
     @State private var camera: MapCamera?
     @State private var visibleRegion: MKCoordinateRegion?
@@ -71,6 +72,9 @@ struct GymsMapView: View {
     @State private var locator = LocationProvider()
     @State private var centerOnNextFix = false
     @State private var didSetUp = false
+    @State private var showHomeProfileSheet = false
+
+    private var profile: ClimberProfile? { profiles.first }
 
     // Apple Maps search
     @State private var found: [FoundGym] = []
@@ -100,6 +104,23 @@ struct GymsMapView: View {
         .background(Color.paper)
         .navigationTitle("Climbing gyms")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showHomeProfileSheet = true
+                } label: {
+                    Label(profile?.homeCity ?? "Home city", systemImage: "house.and.flag")
+                        .font(.caption.weight(.semibold))
+                }
+                .accessibilityLabel("Set Home City & Home Gym")
+            }
+        }
+        .sheet(isPresented: $showHomeProfileSheet) {
+            HomeCitySheet(profile: profile) { city in
+                Task { await searchByHomeCity(city) }
+            }
+            .presentationDetents([.medium])
+        }
         .onAppear(perform: setUp)
         .onChange(of: gyms.count) { _, _ in setUp() }
         .onChange(of: locator.location) { _, _ in onLocationFix() }
@@ -339,11 +360,22 @@ struct GymsMapView: View {
     }
 
     private func distanceView(_ place: CLLocation) -> some View {
-        let from = locator.location ?? Self.downtown
+        let from: CLLocation = {
+            if let loc = locator.location { return loc }
+            if let p = profile, !(p.homeLat == 0 && p.homeLon == 0) {
+                return CLLocation(latitude: p.homeLat, longitude: p.homeLon)
+            }
+            return Self.downtown
+        }()
+        let fromLabel: String = {
+            if locator.location != nil { return "from you" }
+            if let city = profile?.homeCity, !city.isEmpty { return "from \(city)" }
+            return "from downtown Toronto"
+        }()
         let km = from.distance(from: place) / 1000
         return VStack(alignment: .leading, spacing: 2) {
             Text(km < 10 ? String(format: "%.1f km", km) : "\(Int(km.rounded())) km").font(.headline).foregroundStyle(Color.ink)
-            Text(locator.location != nil ? "from you" : "from downtown Toronto").font(.caption).foregroundStyle(Color.muted)
+            Text(fromLabel).font(.caption).foregroundStyle(Color.muted)
         }
     }
 
@@ -371,11 +403,39 @@ struct GymsMapView: View {
             // Opened from a route ("View on map"): zoom to that gym
             selection = .saved(focusGym.persistentModelID)
             position = .region(region(around: focusGym.coordinate, meters: 3000))
+        } else if let homeCity = profile?.homeCity,
+                  !homeCity.isEmpty,
+                  !homeCity.localizedCaseInsensitiveContains("toronto") {
+            Task { await searchByHomeCity(homeCity) }
         } else {
             selection = gyms.first.map { .saved($0.persistentModelID) }
             position = .automatic // fits every gym on screen
         }
         locator.refreshIfAllowed() // shows the blue dot quietly if permission was given earlier
+    }
+
+    /// Searches Apple Maps for climbing gyms in the user's Home City (for climbers outside Toronto).
+    private func searchByHomeCity(_ city: String) async {
+        searching = true
+        defer { searching = false }
+        let results = await NearbyGymSearch.searchFoundGyms(near: city, skipping: gyms.map(\.location))
+        var merged = found
+        for gym in results where !merged.contains(gym) { merged.append(gym) }
+        found = merged
+        if let first = results.first {
+            selection = .found(first.id)
+            if let p = profile {
+                p.homeLat = first.coordinate.latitude
+                p.homeLon = first.coordinate.longitude
+                try? ctx.save()
+            }
+            withAnimation(.easeInOut(duration: 0.7)) {
+                position = .region(region(around: first.coordinate, meters: 20_000))
+            }
+            Toast.show("Found \(results.count) gyms near \(city)")
+        } else {
+            Toast.show("No gyms returned for \(city) — try panning and tapping Search this area.")
+        }
     }
 
     private func select(_ sel: Selection) {
@@ -524,5 +584,82 @@ private struct FoundPin: View {
             .overlay(Circle().stroke(Color.ink, lineWidth: 2.5))
             .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
             .animation(.spring(duration: 0.25), value: selected)
+    }
+}
+
+/// Sheet to edit the climber's Home City & Home Gym (stored in SwiftData ClimberProfile).
+private struct HomeCitySheet: View {
+    let profile: ClimberProfile?
+    var onCitySaved: (String) -> Void
+
+    @Environment(\.modelContext) private var ctx
+    @Environment(\.dismiss) private var dismiss
+    @State private var displayName = "Climber"
+    @State private var handle = "climber"
+    @State private var homeCity = "Toronto, ON"
+    @State private var homeGymName = "Basecamp Climbing"
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Home Location") {
+                    TextField("Home City (e.g. Vancouver, BC)", text: $homeCity)
+                    TextField("Home Gym", text: $homeGymName)
+                }
+                Section("Climber Identity") {
+                    TextField("Display Name", text: $displayName)
+                    TextField("Handle", text: $handle)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                Section {
+                    Text("Setting a Home City outside Toronto automatically finds climbing gyms near you using Apple Maps.")
+                        .font(.caption)
+                        .foregroundStyle(Color.muted)
+                }
+            }
+            .navigationTitle("Home City & Gym")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { save() }.fontWeight(.bold)
+                }
+            }
+            .onAppear {
+                if let profile {
+                    displayName = profile.displayName
+                    handle = profile.handle
+                    homeCity = profile.homeCity
+                    homeGymName = profile.homeGymName
+                }
+            }
+        }
+    }
+
+    private func save() {
+        let cleanCity = homeCity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanGym = homeGymName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHandle = handle.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "")
+
+        if let profile {
+            profile.homeCity = cleanCity
+            profile.homeGymName = cleanGym
+            profile.displayName = cleanName.isEmpty ? "Climber" : cleanName
+            profile.handle = cleanHandle.isEmpty ? "climber" : cleanHandle
+            profile.updatedAt = .now
+        } else {
+            let newProfile = ClimberProfile(
+                displayName: cleanName.isEmpty ? "Climber" : cleanName,
+                handle: cleanHandle.isEmpty ? "climber" : cleanHandle,
+                homeCity: cleanCity.isEmpty ? "Toronto, ON" : cleanCity,
+                homeGymName: cleanGym.isEmpty ? "Basecamp Climbing" : cleanGym
+            )
+            ctx.insert(newProfile)
+        }
+        try? ctx.save()
+        dismiss()
+        if !cleanCity.isEmpty { onCitySaved(cleanCity) }
     }
 }

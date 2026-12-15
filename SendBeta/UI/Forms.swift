@@ -178,6 +178,8 @@ struct AttemptFormView: View {
     @Environment(\.modelContext) private var ctx
     @Environment(\.dismiss) private var dismiss
     @State private var sent = false
+    @State private var isFlash = false
+    @State private var fellAtMove: Int = 0
     @State private var note = ""
     @State private var loaded = false
 
@@ -190,6 +192,12 @@ struct AttemptFormView: View {
                         Text("Fell").tag(false)
                     }
                     .pickerStyle(.segmented)
+                    if sent {
+                        Toggle("Flash (first go)", isOn: $isFlash)
+                    } else {
+                        Stepper(fellAtMove == 0 ? "Fell at move: Not set" : "Fell at move #\(fellAtMove)",
+                                value: $fellAtMove, in: 0...40)
+                    }
                 }
                 Section("Note") {
                     TextField("e.g. fell at the crux", text: $note, axis: .vertical)
@@ -209,6 +217,8 @@ struct AttemptFormView: View {
                 loaded = true
                 if let existing {
                     sent = existing.sent
+                    isFlash = existing.isFlash
+                    fellAtMove = existing.fellAtMove ?? 0
                     note = existing.note
                 }
             }
@@ -218,13 +228,20 @@ struct AttemptFormView: View {
 
     private func save() {
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let moveNumber: Int? = (!sent && fellAtMove > 0) ? fellAtMove : nil
+        let flashFlag = sent && isFlash
+        let outcome = flashFlag ? "flash" : (sent ? "send" : "attempt")
         if let existing {
             existing.sent = sent
+            existing.isFlash = flashFlag
+            existing.fellAtMove = moveNumber
+            existing.outcome = outcome
             existing.note = cleanNote
             try? ctx.save()
             Toast.show("Attempt updated")
         } else {
-            DataStore.logAttempt(on: route, sent: sent, note: cleanNote, in: ctx)
+            DataStore.logAttempt(on: route, sent: sent, note: cleanNote,
+                                 fellAtMove: moveNumber, isFlash: flashFlag, outcome: outcome, in: ctx)
             Toast.show("Attempt logged")
         }
         dismiss()

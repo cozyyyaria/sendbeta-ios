@@ -1,14 +1,26 @@
 import SwiftUI
 import PhotosUI
 
-/// Capture: record with the camera or import a climbing video, then open the analyzer.
+/// Capture: switch between **Video** (record / import / Tripod with auto-hold & pose analysis)
+/// and **Photo** (snap or pick a wall picture with automatic hold detection & color clustering).
 struct CaptureView: View {
     /// Set when opened from a route's "Log an attempt".
     var route: Route?
 
-    @State private var pickerItem: PhotosPickerItem?
-    @State private var showCamera = false
+    enum CaptureMode: String, CaseIterable, Identifiable {
+        case video = "Video"
+        case photo = "Photo"
+        var id: String { rawValue }
+    }
+
+    @State private var mode: CaptureMode = .video
+    @State private var videoPickerItem: PhotosPickerItem?
+    @State private var photoPickerItem: PhotosPickerItem?
+    @State private var showVideoCamera = false
+    @State private var showPhotoCamera = false
     @State private var recordedURL: URL?
+    @State private var capturedPhoto: UIImage?
+    @State private var showPhotoScannerSheet = false
     @State private var importing = false
     @State private var importProgress = 0.0
     @State private var pushed: AppRoute?
@@ -18,8 +30,9 @@ struct CaptureView: View {
     var body: some View {
         ZStack {
             Color.ink.ignoresSafeArea()
-            VStack(spacing: 18) {
+            VStack(spacing: 16) {
                 header
+                modeSwitcher
                 viewfinder
                 controls
             }
@@ -29,7 +42,7 @@ struct CaptureView: View {
         .toolbarColorScheme(.dark, for: .navigationBar)
         .toolbarBackground(Color.ink, for: .navigationBar)
         .navigationDestination(item: $pushed) { $0.view }
-        .onChange(of: pickerItem) { _, item in
+        .onChange(of: videoPickerItem) { _, item in
             guard let item else { return }
             importing = true
             importProgress = 0
@@ -40,10 +53,23 @@ struct CaptureView: View {
                     Toast.show("Couldn't import that video")
                 }
                 importing = false
-                pickerItem = nil
+                videoPickerItem = nil
             }
         }
-        .fullScreenCover(isPresented: $showCamera, onDismiss: {
+        .onChange(of: photoPickerItem) { _, item in
+            guard let item else { return }
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   let ui = UIImage(data: data) {
+                    capturedPhoto = ui
+                    showPhotoScannerSheet = true
+                } else {
+                    Toast.show("Couldn't read that photo")
+                }
+                photoPickerItem = nil
+            }
+        }
+        .fullScreenCover(isPresented: $showVideoCamera, onDismiss: {
             // Push only once the camera is gone, so the navigation isn't dropped
             if let url = recordedURL {
                 recordedURL = nil
@@ -53,28 +79,79 @@ struct CaptureView: View {
             CameraPicker(mode: .video, onVideo: { url in recordedURL = url })
                 .ignoresSafeArea()
         }
+        .fullScreenCover(isPresented: $showPhotoCamera, onDismiss: {
+            if capturedPhoto != nil {
+                showPhotoScannerSheet = true
+            }
+        }) {
+            CameraPicker(mode: .photo, onPhoto: { image in capturedPhoto = image })
+                .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showPhotoScannerSheet, onDismiss: { capturedPhoto = nil }) {
+            NavigationStack {
+                WallScannerView(targetRoute: route, initialImage: capturedPhoto)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { showPhotoScannerSheet = false }
+                        }
+                    }
+            }
+        }
         .fullScreenCover(isPresented: $showTripod, onDismiss: {
             if let url = tripodURL {
                 tripodURL = nil
                 pushed = .analyzerNew(url, source: "Tripod recording", route: route)
             }
         }) {
-            TripodView { url in tripodURL = url }
+            TripodView(route: route) { url in tripodURL = url }
         }
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Eyebrow("New attempt", color: .lime)
-            Text(route.map { "Capture · \($0.name)" } ?? "Capture beta")
-                .font(.system(size: 28, weight: .heavy, design: .rounded))
-                .foregroundStyle(.white)
-            Text("Frame the full wall and keep the climber in view")
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.7))
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 6) {
+                Eyebrow(mode == .video ? "New attempt" : "Auto-detect wall", color: .lime)
+                Text(route.map { "Capture · \($0.name)" } ?? "Capture beta")
+                    .font(.system(size: 28, weight: .heavy, design: .rounded))
+                    .foregroundStyle(.white)
+                Text(mode == .video
+                     ? "Auto-detects climber pose & wall holds from your video"
+                     : "Snap or pick a wall photo to auto-detect holds & routes")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+            Spacer()
+            Button {
+                pushed = route.map { .wallScannerForRoute($0) } ?? .wallScanner
+            } label: {
+                Label("Scanner", systemImage: "camera.viewfinder")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.ink)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.lime, in: Capsule())
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 8)
+    }
+
+    private var modeSwitcher: some View {
+        HStack(spacing: 6) {
+            ForEach(CaptureMode.allCases) { item in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { mode = item }
+                } label: {
+                    Label(item.rawValue, systemImage: item == .video ? "video.fill" : "camera.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(mode == item ? Color.ink : .white.opacity(0.8))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(mode == item ? Color.lime : Color.white.opacity(0.1), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 
     private var viewfinder: some View {
@@ -91,11 +168,11 @@ struct CaptureView: View {
                         .foregroundStyle(Color.lime)
                     LabeledProgressBar(title: "Importing video", value: importProgress, dark: true)
                         .frame(maxWidth: 260)
-                    Text("Then the analyzer opens and tracks your movement.")
+                    Text("Then the analyzer opens and tracks holds & movement.")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.6))
-                } else {
-                    PhotosPicker(selection: $pickerItem, matching: .videos) {
+                } else if mode == .video {
+                    PhotosPicker(selection: $videoPickerItem, matching: .videos) {
                         Image(systemName: "square.and.arrow.down")
                             .font(.system(size: 30, weight: .bold))
                             .foregroundStyle(Color.ink)
@@ -105,14 +182,32 @@ struct CaptureView: View {
                     Text("Import a climbing video")
                         .font(.headline)
                         .foregroundStyle(.white)
-                    Text("or tap the red button to record")
+                    Text("or tap the red button to record (holds & pose auto-detect)")
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.6))
+                        .multilineTextAlignment(.center)
+                } else {
+                    PhotosPicker(selection: $photoPickerItem, matching: .images) {
+                        Image(systemName: "camera.viewfinder")
+                            .font(.system(size: 30, weight: .bold))
+                            .foregroundStyle(Color.ink)
+                            .frame(width: 84, height: 84)
+                            .background(Color.lime, in: Circle())
+                    }
+                    Text("Pick a wall photo")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Text("or tap the shutter to snap & auto-detect holds")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.6))
+                        .multilineTextAlignment(.center)
                 }
             }
+            .padding(.horizontal, 24)
             VStack {
                 Spacer()
-                Label("Keep the climber inside the frame", systemImage: "figure.climbing")
+                Label(mode == .video ? "Keep the climber & wall inside the frame" : "Stand square-on to the wall for clean hold detection",
+                      systemImage: mode == .video ? "figure.climbing" : "sparkles")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.8))
                     .padding(.horizontal, 12)
@@ -126,34 +221,58 @@ struct CaptureView: View {
 
     private var controls: some View {
         HStack {
-            PhotosPicker(selection: $pickerItem, matching: .videos) {
-                controlLabel("Gallery", systemImage: "photo.on.rectangle")
+            if mode == .video {
+                PhotosPicker(selection: $videoPickerItem, matching: .videos) {
+                    controlLabel("Gallery", systemImage: "photo.on.rectangle")
+                }
+            } else {
+                PhotosPicker(selection: $photoPickerItem, matching: .images) {
+                    controlLabel("Photos", systemImage: "photo.on.rectangle")
+                }
             }
+
             Spacer()
+
             Button {
                 if CameraPicker.isAvailable {
-                    showCamera = true
+                    if mode == .video { showVideoCamera = true } else { showPhotoCamera = true }
                 } else {
-                    Toast.show("No camera here (simulator?). Import a video instead.")
+                    Toast.show(mode == .video
+                               ? "No camera here (simulator?). Import a video instead."
+                               : "No camera here (simulator?). Pick a photo instead.")
                 }
             } label: {
                 ZStack {
                     Circle().stroke(Color.white, lineWidth: 4).frame(width: 82, height: 82)
-                    Circle().fill(Color(hex: 0xE5484D)).frame(width: 64, height: 64)
+                    if mode == .video {
+                        Circle().fill(Color(hex: 0xE5484D)).frame(width: 64, height: 64)
+                    } else {
+                        Circle().fill(Color.white).frame(width: 64, height: 64)
+                    }
                 }
             }
-            .accessibilityLabel("Record")
+            .accessibilityLabel(mode == .video ? "Record video" : "Take wall photo")
+
             Spacer()
-            Button {
-                if CameraPicker.isAvailable {
-                    showTripod = true
-                } else {
-                    Toast.show("No camera here (simulator?). Import a video instead.")
+
+            if mode == .video {
+                Button {
+                    if CameraPicker.isAvailable {
+                        showTripod = true
+                    } else {
+                        Toast.show("No camera here (simulator?). Import a video instead.")
+                    }
+                } label: {
+                    controlLabel("Tripod", systemImage: "camera.metering.center.weighted")
                 }
-            } label: {
-                controlLabel("Tripod", systemImage: "camera.metering.center.weighted")
+                .accessibilityHint("Records attempts automatically and saves falls and sends")
+            } else {
+                Button {
+                    pushed = route.map { .wallScannerForRoute($0) } ?? .wallScanner
+                } label: {
+                    controlLabel("Scanner", systemImage: "viewfinder")
+                }
             }
-            .accessibilityHint("Records by itself when a climber steps into the frame")
         }
         .padding(.horizontal, 12)
     }

@@ -48,6 +48,9 @@ struct TechniqueCard: View {
             .tint(.limeDark)
 
             if let t = model.technique {
+                if let coaching = model.coaching, !coaching.topTakeaways.isEmpty {
+                    contextualTakeawaysSection(coaching)
+                }
                 switch mode {
                 case .kids: kids(t)
                 case .coached: coached(t)
@@ -66,6 +69,59 @@ struct TechniqueCard: View {
         .onChange(of: modeRaw) { _, raw in
             // Kids learn from the shape: turn the triangle on for them
             if raw == CoachMode.kids.rawValue { showStance = true }
+        }
+    }
+
+    // MARK: Contextual Coaching (Idle Bent-Arm Time, Context-Aware CoM, Verified Fall)
+
+    @ViewBuilder
+    private func contextualTakeawaysSection(_ report: ContextualCoachingReport) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Top coaching moments").font(.headline).foregroundStyle(Color.ink)
+                Spacer()
+                Text(String(format: "Idle bent-arm: %.1fs", report.idleBentArmSeconds))
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(report.idleBentArmSeconds >= 2.0 ? Color.coral : Color.sbGreen)
+            }
+            ForEach(report.topTakeaways) { item in
+                let accent: Color = switch item.severity {
+                case .tip: .gold
+                case .strong: .sbGreen
+                case .fall: .coral
+                }
+                Button { model.jump(to: item.timeMs) } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Circle().fill(accent).frame(width: 8, height: 8)
+                            Text(item.phase.rawValue.uppercased())
+                                .font(.caption2.weight(.heavy))
+                                .foregroundStyle(Color.muted)
+                            Spacer()
+                            Text(Fmt.clock(item.timeMs))
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(Color.ink)
+                        }
+                        Text(item.headline)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.ink)
+                            .multilineTextAlignment(.leading)
+                        Text(item.why)
+                            .font(.caption)
+                            .foregroundStyle(Color.muted)
+                            .multilineTextAlignment(.leading)
+                        if let suppressed = item.suppressedWarning {
+                            Text(suppressed)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.sbGreen)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 

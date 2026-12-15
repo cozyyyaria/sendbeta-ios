@@ -70,6 +70,8 @@ struct TechniqueReport {
     let feetFirstMoves: Int
     /// Time spent still with bent, loaded arms (deciding where to go while gripping hard).
     let overGripMs: Int
+    /// Idle bent-arm time (stationary hips + elbow < 150° for > 1.5s; never penalizes active pulls).
+    let idleBentArmMs: Int
     let events: [Event]
 
     private let samples: [Sample]
@@ -124,28 +126,33 @@ struct TechniqueReport {
             hipStill.append((b.t, Self.dist(a.hip, b.hip) / seconds < Self.stillSpeed))
         }
 
-        // Straight arms: only arms holding the body up (hand above shoulder) count
+        // Straight arms: only arms holding the body up (hand above shoulder) count.
+        // Idle bent-arm time only flags elbow < 150° while hips are stationary for > 1.5s (never active pulls).
         var straight = 0, considered = 0
         var bent: [(Int, Bool)] = []
         var overGrip: [(Int, Bool)] = []
+        var idleBent: [(Int, Bool)] = []
         for (i, s) in samples.enumerated() {
             let loaded = [Side.left, .right].compactMap { side -> Double? in
                 guard let w = s.wrist(side), let sh = s.shoulder(side), w.y < sh.y else { return nil }
                 return s.elbowAngle(side)
             }
             let isBent = loaded.contains { $0 < Self.bentArmDegrees }
+            let isSubStraight = loaded.contains { $0 < Self.straightArmDegrees }
             if !loaded.isEmpty {
                 considered += 1
                 if loaded.allSatisfy({ $0 >= Self.straightArmDegrees }) { straight += 1 }
             }
             bent.append((s.t, isBent))
             overGrip.append((s.t, isBent && hipStill[i].1))
+            idleBent.append((s.t, isSubStraight && hipStill[i].1))
         }
         straightArms = considered >= 5 ? Double(straight) / Double(considered) : nil
         events += Self.runs(bent, minMs: Self.bentArmMinMs).map { Event(kind: .bentArms, startMs: $0.lowerBound, endMs: $0.upperBound, side: nil) }
         let gripRuns = Self.runs(overGrip, minMs: Self.overGripMinMs)
         events += gripRuns.map { Event(kind: .overGrip, startMs: $0.lowerBound, endMs: $0.upperBound, side: nil) }
         overGripMs = gripRuns.reduce(0) { $0 + $1.upperBound - $1.lowerBound }
+        idleBentArmMs = Self.runs(idleBent, minMs: Self.bentArmMinMs).reduce(0) { $0 + $1.upperBound - $1.lowerBound }
 
         // Hips turned in: the shoulders look narrower when the body turns side-on to the camera
         let ratios = samples.compactMap(\.shoulderWidth)
@@ -154,8 +161,20 @@ struct TechniqueReport {
         let turned = square > 0 ? ratios.filter { $0 < square * Self.turnedRatio }.count : 0
         hipsTurned = ratios.isEmpty ? 0 : Double(turned) / Double(ratios.count)
 
-        // Balance: hips far to one side of the feet
-        let balance = samples.compactMap { $0.hipOffset.map { abs($0) > Self.offBalanceReach } }
+        // Balance: hips far to one side of the feet, suppressing intentional dynos, flags, and heel/toe hooks
+        let balance = samples.compactMap { s -> Bool? in
+            guard let off = s.hipOffset else { return nil }
+            let nearDyno = dynoTimes.contains { abs(s.t - $0) <= 500 }
+            let highFoot = [Side.left, .right].contains { side in
+                s.ankle(side).map { $0.y < s.hip.y + 0.05 } ?? false
+            }
+            let wideFlag = [Side.left, .right].contains { side in
+                guard let a = s.ankle(side), let knee = s.kneeAngle(side) else { return false }
+                return abs(a.x - s.hip.x) > Self.flagReach && knee > Self.flagKneeDegrees
+            }
+            if nearDyno || highFoot || wideFlag { return false }
+            return abs(off) > Self.offBalanceReach
+        }
         offBalance = balance.isEmpty ? 0 : Double(balance.filter { $0 }.count) / Double(balance.count)
 
         // Moves, per side
@@ -390,6 +409,16 @@ struct TechniqueReport {
         if hipX < lo - margin || hipX > hi + margin { return .offside }
         if hi - lo < hipWidth * 1.2 { return .narrow }
         return .triangle
+    }
+
+    /// Context-aware stance for the live overlay: suppresses `.offside` warnings during intentional
+    /// dynamic moves, flags, and heel/toe hooks.
+    static func contextualStance(of pose: PoseLandmarks, isDynamic: Bool = false) -> Stance? {
+        guard let raw = stance(of: pose) else { return nil }
+        if raw == .offside && (isDynamic || ContextualCoachingReport.isFlaggingOrHooking(pose)) {
+            return .triangle
+        }
+        return raw
     }
 
     // MARK: Helpers

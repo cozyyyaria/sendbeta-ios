@@ -77,17 +77,34 @@ final class PoseAnalyzer: @unchecked Sendable {
         clipGenerator.requestedTimeToleranceAfter = tolerance
     }
 
+    /// Detects all people in the first frame so the user can tap to lock onto one climber.
+    func detectClimbersOnFirstFrame() async -> [ClimberBox] {
+        let time = CMTime(value: 0, timescale: 1000)
+        guard let image = try? await exactGenerator.image(at: time).image else { return [] }
+        return SingleClimberTracker.detectClimbers(in: image)
+    }
+
     /// Detects the climber's pose in the exact frame at [timeMs]. Returns nil if nobody is found.
-    func analyzeFrame(timeMs: Int) async -> PoseFrame? {
+    func analyzeFrame(timeMs: Int, lockedVisionBox: CGRect? = nil) async -> PoseFrame? {
         let time = CMTime(value: CMTimeValue(timeMs), timescale: 1000)
         guard let image = try? await exactGenerator.image(at: time).image else { return nil }
+        if let lockedVisionBox {
+            let candidates = SingleClimberTracker.detectClimbers(in: image)
+            let tracked = SingleClimberTracker.trackLockedBox(previousVisionBox: lockedVisionBox, candidates: candidates)
+            if let locked = SingleClimberTracker.detectLockedPose(in: image, timeMs: timeMs, lockedVisionBox: tracked) {
+                return locked
+            }
+        }
         return Self.detect(image, timeMs: timeMs)
     }
 
     /// Samples the whole clip (~10 frames per second, up to 150) to trace how the climber moved.
+    /// Locks onto a single climber via IoU + padded regionOfInterest so background climbers never hijack the skeleton.
     /// [onPartial] delivers results as they come in so the skeleton shows up right away.
     func analyzeClip(
         durationMs: Int,
+        lockedBox: ClimberBox? = nil,
+        routeHoldPoints: [NormPoint] = [],
         onProgress: @escaping @MainActor @Sendable (Int) -> Void,
         onPartial: @escaping @MainActor @Sendable (ClipAnalysis) -> Void
     ) async throws -> ClipAnalysis {
@@ -98,12 +115,30 @@ final class PoseAnalyzer: @unchecked Sendable {
         var frames: [PoseFrame] = []
         var done = 0
         var lastPartial = 0
+        var currentVisionBox: CGRect? = lockedBox?.visionRect
+
         for await result in clipGenerator.images(for: times) {
             try Task.checkCancellation()
             switch result {
             case .success(requestedTime: let requested, image: let image, actualTime: _):
                 let ms = Int((requested.seconds * 1000).rounded())
-                if let frame = Self.detect(image, timeMs: ms) { frames.append(frame) }
+                let candidates = SingleClimberTracker.detectClimbers(in: image)
+                if currentVisionBox == nil, !candidates.isEmpty {
+                    currentVisionBox = SingleClimberTracker.defaultClimber(from: candidates, routeHoldPoints: routeHoldPoints)?.visionRect
+                }
+                if let prevBox = currentVisionBox {
+                    let tracked = SingleClimberTracker.trackLockedBox(
+                        previousVisionBox: prevBox,
+                        candidates: candidates,
+                        routeHoldPoints: routeHoldPoints
+                    )
+                    currentVisionBox = tracked
+                    if let frame = SingleClimberTracker.detectLockedPose(in: image, timeMs: ms, lockedVisionBox: tracked) {
+                        frames.append(frame)
+                    }
+                } else if let frame = Self.detect(image, timeMs: ms) {
+                    frames.append(frame)
+                }
             case .failure(requestedTime: _, error: _):
                 break // a frame that can't be decoded just counts as "no climber"
             }

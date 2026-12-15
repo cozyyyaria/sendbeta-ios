@@ -108,7 +108,11 @@ struct RoutesView: View {
                 }
                 .accessibilityLabel("Filter by gym")
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                NavigationLink(value: AppRoute.wallScanner) {
+                    Image(systemName: "camera.viewfinder")
+                }
+                .accessibilityLabel("Scan wall")
                 Button { showAdd = true } label: { Image(systemName: "plus") }
                     .accessibilityLabel("Add route")
             }
@@ -132,45 +136,90 @@ struct RoutesView: View {
 
 struct RouteRow: View {
     let route: Route
+    @Environment(\.modelContext) private var ctx
 
     var body: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                route.fillColor.opacity(0.25)
-                Image(systemName: "figure.climbing")
-                    .font(.title2)
-                    .foregroundStyle(route.tintColor)
-                if route.photoFileName != nil {
-                    RoutePhotoThumb(fileName: route.photoFileName, maxPixel: 160)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 14) {
+                ZStack {
+                    route.fillColor.opacity(0.25)
+                    Image(systemName: "figure.climbing")
+                        .font(.title2)
+                        .foregroundStyle(route.tintColor)
+                    if route.photoFileName != nil {
+                        RoutePhotoThumb(fileName: route.photoFileName, maxPixel: 160)
+                    }
                 }
-            }
-            .frame(width: 58, height: 58)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .frame(width: 58, height: 58)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(route.name).font(.headline).foregroundStyle(Color.ink).lineLimit(1)
-                Text(route.gymLabel).font(.caption).foregroundStyle(Color.muted).lineLimit(1)
-                HStack(spacing: 6) {
-                    ForEach(route.tagList.prefix(2), id: \.self) { tag in
-                        Text(tag)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.ink)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.paper, in: Capsule())
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(route.name).font(.headline).foregroundStyle(Color.ink).lineLimit(1)
+                    Text(route.gymLabel).font(.caption).foregroundStyle(Color.muted).lineLimit(1)
+                    HStack(spacing: 6) {
+                        ForEach(route.tagList.prefix(2), id: \.self) { tag in
+                            Text(tag)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.ink)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.paper, in: Capsule())
+                        }
+                    }
+                }
+                Spacer(minLength: 4)
+                VStack(alignment: .trailing, spacing: 6) {
+                    GradeBadge(grade: route.grade, color: route.color)
+                    if let label = route.sendStats.shortLabel {
+                        Text(label)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(route.isSent ? Color.sbGreen : Color.muted)
+                    } else {
+                        Text(RouteStyle.stars(route.rating)).font(.caption2).foregroundStyle(Color.gold)
                     }
                 }
             }
-            Spacer(minLength: 4)
-            VStack(alignment: .trailing, spacing: 6) {
-                GradeBadge(grade: route.grade, color: route.color)
-                if let label = route.sendStats.shortLabel {
-                    Text(label)
+
+            // One-tap quick ticks directly on the route card
+            HStack(spacing: 6) {
+                Button {
+                    DataStore.logQuickTick(on: route, outcome: .attempt, in: ctx)
+                } label: {
+                    Text("+1 Tick")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(route.isSent ? Color.sbGreen : Color.muted)
-                } else {
-                    Text(RouteStyle.stars(route.rating)).font(.caption2).foregroundStyle(Color.gold)
+                        .foregroundStyle(Color.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.paper, in: Capsule())
+                        .overlay(Capsule().stroke(Color.line, lineWidth: 1))
                 }
+                .buttonStyle(.borderless)
+
+                Button {
+                    DataStore.logQuickTick(on: route, outcome: .send, in: ctx)
+                } label: {
+                    Text("Send")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.lime, in: Capsule())
+                }
+                .buttonStyle(.borderless)
+
+                Button {
+                    DataStore.logQuickTick(on: route, outcome: .flash, in: ctx)
+                } label: {
+                    Text("Flash ⚡")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.ink, in: Capsule())
+                }
+                .buttonStyle(.borderless)
+
+                Spacer()
             }
         }
         .padding(12)

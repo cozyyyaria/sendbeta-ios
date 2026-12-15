@@ -14,6 +14,7 @@ enum MediaFiles {
     static var documents: URL { fm.urls(for: .documentDirectory, in: .userDomainMask)[0] }
     static var videosDir: URL { directory("videos") }
     static var photosDir: URL { directory("route_photos") }
+    static var holdCropsDir: URL { directory("hold_crops") }
 
     private static func directory(_ name: String) -> URL {
         let url = documents.appendingPathComponent(name, isDirectory: true)
@@ -65,9 +66,9 @@ enum MediaFiles {
         }
     }
 
-    /// Bytes used by saved videos and route photos (shown in About).
+    /// Bytes used by saved videos, route photos, and hold close-ups (shown in About).
     static func storageUsedBytes() -> Int64 {
-        [videosDir, photosDir].reduce(0) { sum, dir in
+        [videosDir, photosDir, holdCropsDir].reduce(0) { sum, dir in
             let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
             return sum + files.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
         }
@@ -114,6 +115,36 @@ enum MediaFiles {
     static func deletePhoto(_ fileName: String?) {
         guard let fileName else { return }
         try? fm.removeItem(at: photosDir.appendingPathComponent(fileName))
+    }
+
+    // MARK: Hold close-up crops
+
+    static func holdCropURL(_ fileName: String?) -> URL? {
+        guard let fileName else { return nil }
+        let url = holdCropsDir.appendingPathComponent(fileName)
+        return fm.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Saves a cropped close-up JPEG of a single hold into Documents/hold_crops/.
+    static func storeHoldCrop(_ image: UIImage) -> String? {
+        guard let data = image.jpegData(compressionQuality: 0.88) else { return nil }
+        let name = "hold_\(timestamp())_\(UUID().uuidString.prefix(6)).jpg"
+        do {
+            try data.write(to: holdCropsDir.appendingPathComponent(name), options: .atomic)
+            return name
+        } catch {
+            return nil
+        }
+    }
+
+    static func loadHoldCrop(_ fileName: String?) -> UIImage? {
+        guard let url = holdCropURL(fileName) else { return nil }
+        return UIImage(contentsOfFile: url.path)
+    }
+
+    static func deleteHoldCrop(_ fileName: String?) {
+        guard let fileName else { return }
+        try? fm.removeItem(at: holdCropsDir.appendingPathComponent(fileName))
     }
 
     private static let photoCache = NSCache<NSString, UIImage>()

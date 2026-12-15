@@ -31,6 +31,8 @@ struct AnalyzerView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     header
                     videoCard.id("video")
+                    if !model.detectedWallHolds.isEmpty { detectedHoldsBar }
+                    if model.detectedClimbers.count > 1 { climberLockBar }
                     controls
                     importButton
                     toolsCard
@@ -252,7 +254,8 @@ struct AnalyzerView: View {
                 markers: model.markers,
                 timeMs: Int(ms),
                 placing: model.placingType,
-                showStance: showStance
+                showStance: showStance,
+                detectedHolds: model.showDetectedHolds ? model.detectedWallHolds.filter(\.inActiveRoute) : []
             )
         }
         .contentShape(Rectangle())
@@ -286,6 +289,55 @@ struct AnalyzerView: View {
                 .foregroundStyle(.white.opacity(0.7))
                 .padding(.bottom, 18)
         }
+    }
+
+    private var detectedHoldsBar: some View {
+        let activeCount = model.detectedWallHolds.filter(\.inActiveRoute).count
+        return HStack(spacing: 10) {
+            Image(systemName: "sparkles").foregroundStyle(Color.sbGreen)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Auto-detected \(activeCount) holds on wall")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.ink)
+                Text("Detected from frame 1 of your video")
+                    .font(.caption2)
+                    .foregroundStyle(Color.muted)
+            }
+            Spacer()
+            Button(model.showDetectedHolds ? "Hide" : "Show") {
+                model.showDetectedHolds.toggle()
+            }
+            .font(.caption.weight(.bold))
+            .foregroundStyle(Color.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(model.showDetectedHolds ? Color.lime : Color.paper, in: Capsule())
+        }
+        .card(padding: 12)
+    }
+
+    private var climberLockBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Eyebrow("Multiple climbers detected · tap to lock")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(model.detectedClimbers.enumerated()), id: \.element.id) { idx, box in
+                        let selected = model.lockedClimber?.id == box.id
+                        Button {
+                            model.lockClimber(box)
+                        } label: {
+                            ChipLabel(
+                                text: "Climber \(idx + 1)",
+                                selected: selected,
+                                dot: selected ? .limeDark : .muted
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .card(padding: 12)
     }
 
     // MARK: Controls
@@ -520,6 +572,8 @@ struct AnalyzerOverlay: View {
     let placing: BetaMarkerType?
     /// Draw the base of support: feet-to-hips triangle and a plumb line from the hips.
     var showStance = false
+    /// Optional auto-detected wall holds from frame 1.
+    var detectedHolds: [ScannedHold] = []
 
     private static let bones: [(PoseJoint, PoseJoint)] = [
         (.nose, .neck),
@@ -540,6 +594,18 @@ struct AnalyzerOverlay: View {
             let r = videoRect.width > 0 ? videoRect : CGRect(origin: .zero, size: size)
             func pt(_ p: NormPoint) -> CGPoint { CGPoint(x: r.minX + p.x * r.width, y: r.minY + p.y * r.height) }
 
+            // 0. Auto-detected wall holds (subtle outlines beneath skeleton)
+            for hold in detectedHolds {
+                let cx = r.minX + hold.x * r.width
+                let cy = r.minY + hold.y * r.height
+                let hw = max(hold.w * r.width, 14)
+                let hh = max(hold.h * r.height, 14)
+                let box = CGRect(x: cx - hw / 2, y: cy - hh / 2, width: hw, height: hh)
+                let rounded = Path(roundedRect: box, cornerRadius: 6)
+                ctx.fill(rounded, with: .color(Color(hex: hold.colorHex).opacity(0.16)))
+                ctx.stroke(rounded, with: .color(Color.lime.opacity(0.75)), lineWidth: 1.5)
+            }
+
             // 1. Hip movement path across the clip
             if trajectory.count >= 2 {
                 var path = Path()
@@ -548,8 +614,8 @@ struct AnalyzerOverlay: View {
                 ctx.stroke(path, with: .color(.gold), style: StrokeStyle(lineWidth: 3, lineJoin: .round, dash: [6, 5]))
             }
 
-            // 2. Base of support (the "triangle"), under the skeleton
-            if showStance, let pose, let stance = TechniqueReport.stance(of: pose),
+            // 2. Base of support (the "triangle"), under the skeleton — context-aware so dynos/flags/hooks don't trigger offside alarms
+            if showStance, let pose, let stance = TechniqueReport.contextualStance(of: pose),
                let la = pose[.leftAnkle], let ra = pose[.rightAnkle], let lh = pose[.leftHip], let rh = pose[.rightHip] {
                 let hip = pt(NormPoint(x: (lh.x + rh.x) / 2, y: (lh.y + rh.y) / 2))
                 let color: Color = switch stance {
