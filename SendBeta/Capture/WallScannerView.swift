@@ -360,8 +360,9 @@ struct WallScannerView: View {
 
     enum CanvasTool: String, CaseIterable, Identifiable {
         case toggle = "Toggle"
-        case addHold = "+ Add Hold"
-        case calibrateScale = "Scale (T-Nuts)"
+        case addHold = "+ Add"
+        case erase = "Erase"
+        case calibrateScale = "Scale"
         var id: String { rawValue }
     }
 
@@ -393,6 +394,12 @@ struct WallScannerView: View {
     @State private var showFullScreen = false
     @State private var rejectedPoints: [NormPoint] = []
     @State private var exportedYOLOURL: URL?
+    @State private var spotlight = false
+    @State private var highlightedHoldId: String?
+    @State private var inspectingHold: ScannedHold?
+    @State private var holdCropCache: [String: UIImage] = [:]
+    @State private var holdsUndoStack: [[ScannedHold]] = []
+    @State private var erasedInCurrentSwipe = 0
 
     private var scaleRef: WallScaleReference? {
         guard let a = scalePointA, let b = scalePointB else { return nil }
@@ -422,6 +429,8 @@ struct WallScannerView: View {
 
                     if tool == .calibrateScale {
                         scaleCalibrationBar
+                    } else if tool == .erase {
+                        massEraseBar
                     }
                 }
 
@@ -465,6 +474,11 @@ struct WallScannerView: View {
                             }
                         }
                     }
+                }
+
+                // Scanned Holds Close-Up Verification Strip (zoomed thumbnail of every active hold)
+                if let wallImage, !spatialSummary.orderedHolds.isEmpty {
+                    scannedHoldCloseUpsCard(wallImage: wallImage)
                 }
 
                 // Spatial & Sequence Features Card (hold spacing, directions, calibrated reach)
@@ -513,8 +527,16 @@ struct WallScannerView: View {
                     scalePointA: $scalePointA,
                     scalePointB: $scalePointB,
                     scaleKnownCm: $scaleKnownCm,
+                    spotlight: $spotlight,
                     scanning: scanning,
+                    canUndo: !holdsUndoStack.isEmpty,
                     onTapCanvas: { handleCanvasTap(at: $0) },
+                    onEraseBegin: { beginEraseSwipe() },
+                    onEraseDrag: { eraseHolds(near: $0) },
+                    onEraseEnd: { endEraseSwipe() },
+                    onUndo: { undoHolds() },
+                    onClearActive: { clearActiveHolds() },
+                    onDeleteInactive: { deleteInactiveHolds() },
                     onSelectCluster: { selectCluster($0) },
                     onRescan: { Task { await runHoldScan() } },
                     onSave: {
@@ -522,6 +544,32 @@ struct WallScannerView: View {
                         saveRoute(image: wallImage)
                     }
                 )
+            }
+        }
+        .sheet(item: $inspectingHold) { hold in
+            if let wallImage {
+                ScannedHoldCloseUpInspector(
+                    hold: hold,
+                    crop: cropImage(for: hold, in: wallImage),
+                    onUpdateType: { newType in
+                        if let idx = holds.firstIndex(where: { $0.id == hold.id }) {
+                            holds[idx].holdType = newType
+                        }
+                    },
+                    onToggleStart: {
+                        if let idx = holds.firstIndex(where: { $0.id == hold.id }) {
+                            holds[idx].isStartCandidate.toggle()
+                        }
+                    },
+                    onRemove: {
+                        if let idx = holds.firstIndex(where: { $0.id == hold.id }) {
+                            holds[idx].inActiveRoute = false
+                            rejectedPoints.append(NormPoint(x: hold.x, y: hold.y))
+                        }
+                        if highlightedHoldId == hold.id { highlightedHoldId = nil }
+                    }
+                )
+                .presentationDetents([.medium])
             }
         }
         .onChange(of: selectedItem) { _, newItem in
@@ -563,16 +611,37 @@ struct WallScannerView: View {
                     scalePointA: scalePointA,
                     scalePointB: scalePointB,
                     scaleKnownCm: scaleKnownCm,
+                    spotlight: spotlight,
+                    highlightedHoldId: highlightedHoldId,
+                    eraseMode: tool == .erase,
                     onTapPoint: { pt in
                         if tool == .toggle {
                             toggleHold(near: pt)
                         } else {
                             handleCanvasTap(at: pt)
                         }
-                    }
+                    },
+                    onEraseBegin: { beginEraseSwipe() },
+                    onEraseDrag: { eraseHolds(near: $0) },
+                    onEraseEnd: { endEraseSwipe() }
                 )
                 .frame(height: 360)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(alignment: .topLeading) {
+                    if !holds.filter(\.inActiveRoute).isEmpty {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { spotlight.toggle() }
+                        } label: {
+                            Label(spotlight ? "Spotlight On" : "Spotlight", systemImage: spotlight ? "sun.max.fill" : "sun.max")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(spotlight ? Color.ink : .white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .background(spotlight ? Color.lime : Color.black.opacity(0.65), in: Capsule())
+                        }
+                        .padding(10)
+                    }
+                }
                 .overlay(alignment: .topTrailing) {
                     Button { showFullScreen = true } label: {
                         Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -621,6 +690,49 @@ struct WallScannerView: View {
         }
     }
 
+    private var massEraseBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: "eraser.fill").foregroundStyle(Color.coral)
+                Text("Swipe across holds on the photo to mass-delete")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.ink)
+                Spacer()
+                Button { undoHolds() } label: {
+                    Label("Undo", systemImage: "arrow.uturn.backward")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(holdsUndoStack.isEmpty ? Color.muted : Color.ink)
+                }
+                .disabled(holdsUndoStack.isEmpty)
+            }
+            HStack(spacing: 8) {
+                Button("Delete Other Colors") { deleteInactiveHolds() }
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color.ink)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.paper, in: Capsule())
+                    .buttonStyle(.plain)
+
+                Button("Clear Active Holds") { clearActiveHolds() }
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.coral, in: Capsule())
+                    .buttonStyle(.plain)
+
+                Button("Clear All") { clearAllHolds() }
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color.danger)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.paper, in: Capsule())
+                    .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.coral.opacity(0.45), lineWidth: 1))
+    }
+
     private var scaleCalibrationBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -651,6 +763,99 @@ struct WallScannerView: View {
         .padding(12)
         .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.line, lineWidth: 1))
+    }
+
+    private func cropImage(for hold: ScannedHold, in wallImage: UIImage) -> UIImage? {
+        if let cached = holdCropCache[hold.id] { return cached }
+        return HoldCropper.cropCloseUp(from: wallImage, hold: hold, paddingFactor: 2.1)
+    }
+
+    private func scannedHoldCloseUpsCard(wallImage: UIImage) -> some View {
+        let ordered = spatialSummary.orderedHolds
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Eyebrow("Verify scanned holds")
+                    Text("Hold close-ups (\(ordered.count))").font(.headline).foregroundStyle(Color.ink)
+                }
+                Spacer()
+                Text("Tap to inspect · × to remove")
+                    .font(.caption2)
+                    .foregroundStyle(Color.muted)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(Array(ordered.enumerated()), id: \.element.id) { idx, hold in
+                        let isSelected = highlightedHoldId == hold.id
+                        VStack(spacing: 5) {
+                            ZStack(alignment: .topTrailing) {
+                                Button {
+                                    highlightedHoldId = hold.id
+                                    inspectingHold = hold
+                                } label: {
+                                    Group {
+                                        if let crop = cropImage(for: hold, in: wallImage) {
+                                            Image(uiImage: crop)
+                                                .resizable()
+                                                .scaledToFill()
+                                        } else {
+                                            Color.paper
+                                        }
+                                    }
+                                    .frame(width: 74, height: 74)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(isSelected ? Color.gold : Color.lime, lineWidth: isSelected ? 3 : 1.8)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    if let hIdx = holds.firstIndex(where: { $0.id == hold.id }) {
+                                        holds[hIdx].inActiveRoute = false
+                                        rejectedPoints.append(NormPoint(x: hold.x, y: hold.y))
+                                        if highlightedHoldId == hold.id { highlightedHoldId = nil }
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 18))
+                                        .foregroundStyle(.white, Color.coral)
+                                }
+                                .offset(x: 4, y: -4)
+                                .accessibilityLabel("Remove hold \(idx + 1)")
+                            }
+
+                            HStack(spacing: 4) {
+                                Text("#\(idx + 1)")
+                                    .font(.caption2.weight(.heavy))
+                                    .foregroundStyle(Color.ink)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(isSelected ? Color.gold : Color.lime, in: Capsule())
+                                Text(hold.holdType)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color.muted)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(width: 82)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .padding(14)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.line, lineWidth: 1))
+        .onChange(of: holds.count) { _, _ in
+            // Cache close-ups for active holds so scrolling stays instant
+            for h in holds where holdCropCache[h.id] == nil {
+                if let crop = HoldCropper.cropCloseUp(from: wallImage, hold: h, paddingFactor: 2.1) {
+                    holdCropCache[h.id] = crop
+                }
+            }
+        }
     }
 
     private var spatialCard: some View {
@@ -832,9 +1037,88 @@ struct WallScannerView: View {
         }
     }
 
+    private func pushUndoSnapshot() {
+        holdsUndoStack.append(holds)
+        if holdsUndoStack.count > 25 { holdsUndoStack.removeFirst() }
+    }
+
+    private func undoHolds() {
+        guard let prev = holdsUndoStack.popLast() else { return }
+        holds = prev
+        Toast.show("Undid hold edit")
+    }
+
+    private func beginEraseSwipe() {
+        pushUndoSnapshot()
+        erasedInCurrentSwipe = 0
+    }
+
+    /// Sweeps away every hold within the eraser brush radius (~0.055 normalized units).
+    private func eraseHolds(near pt: NormPoint) {
+        let brushRadius = 0.058
+        var removedCount = 0
+        holds.removeAll { hold in
+            let hit = hypot(hold.x - pt.x, hold.y - pt.y) <= max(brushRadius, max(hold.w, hold.h) * 0.6)
+            if hit {
+                rejectedPoints.append(NormPoint(x: hold.x, y: hold.y))
+                if highlightedHoldId == hold.id { highlightedHoldId = nil }
+                removedCount += 1
+            }
+            return hit
+        }
+        if removedCount > 0 {
+            erasedInCurrentSwipe += removedCount
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+    }
+
+    private func endEraseSwipe() {
+        if erasedInCurrentSwipe == 0 {
+            // Nothing was erased during this drag; pop unused undo snapshot
+            _ = holdsUndoStack.popLast()
+        } else {
+            Toast.show("Removed \(erasedInCurrentSwipe) \(erasedInCurrentSwipe == 1 ? "hold" : "holds")")
+        }
+        erasedInCurrentSwipe = 0
+    }
+
+    private func deleteInactiveHolds() {
+        let count = holds.filter { !$0.inActiveRoute }.count
+        guard count > 0 else { return }
+        pushUndoSnapshot()
+        for h in holds where !h.inActiveRoute {
+            rejectedPoints.append(NormPoint(x: h.x, y: h.y))
+        }
+        holds.removeAll { !$0.inActiveRoute }
+        Toast.show("Deleted \(count) other-color holds")
+    }
+
+    private func clearActiveHolds() {
+        let count = holds.filter(\.inActiveRoute).count
+        guard count > 0 else { return }
+        pushUndoSnapshot()
+        for h in holds where h.inActiveRoute {
+            rejectedPoints.append(NormPoint(x: h.x, y: h.y))
+        }
+        holds.removeAll { $0.inActiveRoute }
+        highlightedHoldId = nil
+        Toast.show("Cleared \(count) active holds")
+    }
+
+    private func clearAllHolds() {
+        guard !holds.isEmpty else { return }
+        pushUndoSnapshot()
+        holds.removeAll()
+        clusters.removeAll()
+        activeClusterId = nil
+        highlightedHoldId = nil
+        Toast.show("Cleared all holds")
+    }
+
     private func handleCanvasTap(at pt: NormPoint) {
         switch tool {
         case .addHold:
+            pushUndoSnapshot()
             holds.append(ScannedHold(
                 id: "manual-\(UUID().uuidString.prefix(6))",
                 x: pt.x, y: pt.y, w: 0.055, h: 0.055,
@@ -845,6 +1129,10 @@ struct WallScannerView: View {
             recluster()
             if targetRoute == nil { grade = spatialSummary.estimatedGrade }
             Toast.show("Hold added")
+        case .erase:
+            beginEraseSwipe()
+            eraseHolds(near: pt)
+            endEraseSwipe()
         case .calibrateScale:
             if scalePointA == nil || scalePointB != nil {
                 scalePointA = pt
@@ -869,6 +1157,10 @@ struct WallScannerView: View {
         activeClusterId = nil
         scalePointA = nil
         scalePointB = nil
+        highlightedHoldId = nil
+        holdCropCache = [:]
+        rejectedPoints = []
+        exportedYOLOURL = nil
         Task { await runHoldScan() }
     }
 

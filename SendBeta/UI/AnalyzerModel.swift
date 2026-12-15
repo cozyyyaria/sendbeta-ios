@@ -458,6 +458,25 @@ final class AnalyzerModel {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
+    /// Sweeps away every active hold within `radius` of `point` (for drag-to-erase mass delete in Video Analyzer).
+    @discardableResult
+    func eraseWallHolds(near point: NormPoint, radius: Double = 0.06) -> Int {
+        var count = 0
+        detectedWallHolds.removeAll { hold in
+            guard hold.inActiveRoute else { return false }
+            let hit = hypot(hold.x - point.x, hold.y - point.y) <= max(radius, max(hold.w, hold.h) * 0.65)
+            if hit {
+                rejectedHoldPoints.append(NormPoint(x: hold.x, y: hold.y))
+                count += 1
+            }
+            return hit
+        }
+        if count > 0 {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+        return count
+    }
+
     /// Taps on the video while `editingWallHolds == true`:
     /// - If near an active hold, removes it (with Undo).
     /// - Otherwise, adds a manual hold at `point`.

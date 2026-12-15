@@ -11,7 +11,16 @@ struct WallHoldCanvas: View {
     let scalePointA: NormPoint?
     let scalePointB: NormPoint?
     let scaleKnownCm: Double
+    var spotlight: Bool = false
+    var highlightedHoldId: String? = nil
+    var eraseMode: Bool = false
     var onTapPoint: (NormPoint) -> Void
+    var onEraseBegin: () -> Void = {}
+    var onEraseDrag: (NormPoint) -> Void = { _ in }
+    var onEraseEnd: () -> Void = {}
+
+    @State private var eraseLocation: CGPoint?
+    @State private var didBeginErase = false
 
     var body: some View {
         GeometryReader { geo in
@@ -26,16 +35,40 @@ struct WallHoldCanvas: View {
                     scalePointA: scalePointA,
                     scalePointB: scalePointB,
                     scaleKnownCm: scaleKnownCm,
-                    showNumbers: true
+                    showNumbers: true,
+                    spotlight: spotlight,
+                    highlightedHoldId: highlightedHoldId,
+                    eraseBrushPoint: eraseLocation
                 )
             }
             .contentShape(Rectangle())
-            .onTapGesture { location in
-                guard rect.contains(location) else { return }
-                let nx = min(max((location.x - rect.minX) / max(rect.width, 1), 0), 1)
-                let ny = min(max((location.y - rect.minY) / max(rect.height, 1), 0), 1)
-                onTapPoint(NormPoint(x: nx, y: ny))
-            }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard eraseMode else { return }
+                        if !didBeginErase {
+                            didBeginErase = true
+                            onEraseBegin()
+                        }
+                        eraseLocation = value.location
+                        guard rect.contains(value.location) else { return }
+                        let nx = min(max((value.location.x - rect.minX) / max(rect.width, 1), 0), 1)
+                        let ny = min(max((value.location.y - rect.minY) / max(rect.height, 1), 0), 1)
+                        onEraseDrag(NormPoint(x: nx, y: ny))
+                    }
+                    .onEnded { value in
+                        if eraseMode {
+                            eraseLocation = nil
+                            didBeginErase = false
+                            onEraseEnd()
+                            return
+                        }
+                        guard rect.contains(value.location) else { return }
+                        let nx = min(max((value.location.x - rect.minX) / max(rect.width, 1), 0), 1)
+                        let ny = min(max((value.location.y - rect.minY) / max(rect.height, 1), 0), 1)
+                        onTapPoint(NormPoint(x: nx, y: ny))
+                    }
+            )
         }
         .background(Color.ink)
     }
@@ -54,11 +87,29 @@ struct WallHoldCanvas: View {
         scalePointA: NormPoint?,
         scalePointB: NormPoint?,
         scaleKnownCm: Double,
-        showNumbers: Bool
+        showNumbers: Bool,
+        spotlight: Bool = false,
+        highlightedHoldId: String? = nil,
+        eraseBrushPoint: CGPoint? = nil
     ) {
-        ctx.draw(Image(uiImage: image), in: rect)
+        let swiftImage = Image(uiImage: image)
+        ctx.draw(swiftImage, in: rect)
         func toScreen(_ p: NormPoint) -> CGPoint {
             CGPoint(x: rect.minX + p.x * rect.width, y: rect.minY + p.y * rect.height)
+        }
+
+        let orderLookup = Dictionary(uniqueKeysWithValues: orderedHolds.enumerated().map { ($0.element.id, $0.offset + 1) })
+        let inactive = holds.filter { !$0.inActiveRoute }
+        let active = holds.filter(\.inActiveRoute)
+
+        // Spotlight mode: dim non-route wall so ONLY active scanned holds shine through at 100% brightness
+        if spotlight && !active.isEmpty {
+            ctx.fill(Path(rect), with: .color(.black.opacity(0.64)))
+            for hold in active {
+                var clipped = ctx
+                clipped.clip(to: hold.shapePath(in: rect))
+                clipped.draw(swiftImage, in: rect)
+            }
         }
 
         // 1. Bottom-to-top spatial progression line
@@ -74,22 +125,27 @@ struct WallHoldCanvas: View {
         }
 
         // 2. Inactive holds first (subtle outline), then active route holds reshaped to their exact contour
-        let orderLookup = Dictionary(uniqueKeysWithValues: orderedHolds.enumerated().map { ($0.element.id, $0.offset + 1) })
-        let inactive = holds.filter { !$0.inActiveRoute }
-        let active = holds.filter(\.inActiveRoute)
-
-        for hold in inactive {
-            let shape = hold.shapePath(in: rect)
-            ctx.fill(shape, with: .color(Color.black.opacity(0.16)))
-            ctx.stroke(shape, with: .color(Color.white.opacity(0.55)), lineWidth: 1.2)
+        if !spotlight {
+            for hold in inactive {
+                let shape = hold.shapePath(in: rect)
+                ctx.fill(shape, with: .color(Color.black.opacity(0.16)))
+                ctx.stroke(shape, with: .color(Color.white.opacity(0.55)), lineWidth: 1.2)
+            }
         }
 
         for hold in active {
+            let isHighlighted = hold.id == highlightedHoldId
             let shape = hold.shapePath(in: rect)
-            ctx.fill(shape, with: .color(Color(hex: hold.colorHex).opacity(0.32)))
+            if !spotlight {
+                ctx.fill(shape, with: .color(Color(hex: hold.colorHex).opacity(isHighlighted ? 0.42 : 0.28)))
+            }
             var strokeCtx = ctx
-            strokeCtx.addFilter(.shadow(color: .black.opacity(0.55), radius: 2))
-            strokeCtx.stroke(shape, with: .color(Color.lime), style: StrokeStyle(lineWidth: 2.5, lineJoin: .round))
+            strokeCtx.addFilter(.shadow(color: (isHighlighted ? Color.gold : .black).opacity(0.75), radius: isHighlighted ? 6 : 2))
+            strokeCtx.stroke(
+                shape,
+                with: .color(isHighlighted ? Color.gold : Color.lime),
+                style: StrokeStyle(lineWidth: isHighlighted ? 3.5 : 2.4, lineJoin: .round)
+            )
 
             if showNumbers, let num = orderLookup[hold.id] {
                 let c = toScreen(NormPoint(x: hold.x, y: hold.y))
@@ -97,7 +153,7 @@ struct WallHoldCanvas: View {
                 let sz = text.measure(in: CGSize(width: 40, height: 20))
                 let w = max(sz.width + 8, 17)
                 let pill = Path(roundedRect: CGRect(x: c.x - w / 2, y: c.y - 8.5, width: w, height: 17), cornerRadius: 8.5)
-                ctx.fill(pill, with: .color(.lime))
+                ctx.fill(pill, with: .color(isHighlighted ? .gold : .lime))
                 ctx.stroke(pill, with: .color(.ink), lineWidth: 1.2)
                 ctx.draw(text, at: c)
             }
@@ -127,6 +183,14 @@ struct WallHoldCanvas: View {
                 ctx.draw(label, at: mid)
             }
         }
+
+        // 4. Active mass-eraser brush ring while dragging
+        if let brush = eraseBrushPoint {
+            let r: CGFloat = 26
+            let ring = Path(ellipseIn: CGRect(x: brush.x - r, y: brush.y - r, width: r * 2, height: r * 2))
+            ctx.fill(ring, with: .color(Color.coral.opacity(0.28)))
+            ctx.stroke(ring, with: .color(Color.coral), style: StrokeStyle(lineWidth: 2.5, dash: [5, 4]))
+        }
     }
 }
 
@@ -141,8 +205,16 @@ struct WallScannerFullScreenView: View {
     @Binding var scalePointA: NormPoint?
     @Binding var scalePointB: NormPoint?
     @Binding var scaleKnownCm: Double
+    @Binding var spotlight: Bool
     let scanning: Bool
+    let canUndo: Bool
     var onTapCanvas: (NormPoint) -> Void
+    var onEraseBegin: () -> Void
+    var onEraseDrag: (NormPoint) -> Void
+    var onEraseEnd: () -> Void
+    var onUndo: () -> Void
+    var onClearActive: () -> Void
+    var onDeleteInactive: () -> Void
     var onSelectCluster: (CandidateCluster) -> Void
     var onRescan: () -> Void
     var onSave: () -> Void
@@ -154,6 +226,8 @@ struct WallScannerFullScreenView: View {
     @State private var offsetAtGestureStart: CGSize = .zero
     @State private var pinching = false
     @State private var showControls = true
+    @State private var eraseBrushLocation: CGPoint?
+    @State private var didBeginErase = false
 
     private static let maxZoom: CGFloat = 6
     private static let doubleTapZoom: CGFloat = 2.5
@@ -181,15 +255,18 @@ struct WallScannerFullScreenView: View {
                         scalePointA: scalePointA,
                         scalePointB: scalePointB,
                         scaleKnownCm: scaleKnownCm,
-                        showNumbers: true
+                        showNumbers: true,
+                        spotlight: spotlight,
+                        eraseBrushPoint: eraseBrushLocation
                     )
                 }
                 .frame(width: size.width, height: size.height)
             }
             .clipped()
             .contentShape(Rectangle())
-            .gesture(pinch(base: base, size: size).simultaneously(with: pan(base: base, size: size)))
+            .gesture(pinch(base: base, size: size).simultaneously(with: panOrErase(base: base, currentRect: currentRect, size: size)))
             .onTapGesture(count: 2) { location in
+                guard tool != .erase else { return }
                 doubleTap(at: location, base: base, size: size)
             }
             .onTapGesture { location in
@@ -199,7 +276,13 @@ struct WallScannerFullScreenView: View {
                 }
                 let nx = min(max((location.x - currentRect.minX) / max(currentRect.width, 1), 0), 1)
                 let ny = min(max((location.y - currentRect.minY) / max(currentRect.height, 1), 0), 1)
-                onTapCanvas(NormPoint(x: nx, y: ny))
+                if tool == .erase {
+                    onEraseBegin()
+                    onEraseDrag(NormPoint(x: nx, y: ny))
+                    onEraseEnd()
+                } else {
+                    onTapCanvas(NormPoint(x: nx, y: ny))
+                }
             }
             .overlay(alignment: .top) { if showControls { topBar } }
             .overlay(alignment: .bottom) { if showControls { bottomBar } }
@@ -247,17 +330,38 @@ struct WallScannerFullScreenView: View {
             }
     }
 
-    private func pan(base: CGRect, size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 8)
+    private func panOrErase(base: CGRect, currentRect: CGRect, size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 4)
             .onChanged { value in
-                guard zoom > 1, !pinching else { return }
+                guard !pinching else { return }
+                if tool == .erase {
+                    if !didBeginErase {
+                        didBeginErase = true
+                        onEraseBegin()
+                    }
+                    eraseBrushLocation = value.location
+                    guard currentRect.contains(value.location) else { return }
+                    let nx = min(max((value.location.x - currentRect.minX) / max(currentRect.width, 1), 0), 1)
+                    let ny = min(max((value.location.y - currentRect.minY) / max(currentRect.height, 1), 0), 1)
+                    onEraseDrag(NormPoint(x: nx, y: ny))
+                    return
+                }
+                guard zoom > 1 else { return }
                 let o = CGSize(
                     width: offsetAtGestureStart.width + value.translation.width,
                     height: offsetAtGestureStart.height + value.translation.height
                 )
                 offset = clamped(o, zoom: zoom, base: base, size: size)
             }
-            .onEnded { _ in if !pinching { offsetAtGestureStart = offset } }
+            .onEnded { _ in
+                if didBeginErase {
+                    eraseBrushLocation = nil
+                    didBeginErase = false
+                    onEraseEnd()
+                } else if !pinching {
+                    offsetAtGestureStart = offset
+                }
+            }
     }
 
     private func doubleTap(at location: CGPoint, base: CGRect, size: CGSize) {
@@ -315,6 +419,15 @@ struct WallScannerFullScreenView: View {
                 }
             }
 
+            Button { spotlight.toggle() } label: {
+                Image(systemName: spotlight ? "sun.max.fill" : "sun.max")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(spotlight ? Color.ink : .white)
+                    .frame(width: 36, height: 36)
+                    .background(spotlight ? AnyShapeStyle(Color.lime) : AnyShapeStyle(.ultraThinMaterial), in: Circle())
+            }
+            .accessibilityLabel(spotlight ? "Turn off Spotlight" : "Turn on Spotlight")
+
             Button { onRescan() } label: {
                 Label(scanning ? "Scanning…" : "Re-Scan", systemImage: "sparkles")
                     .font(.caption.weight(.bold))
@@ -333,7 +446,33 @@ struct WallScannerFullScreenView: View {
 
     private var bottomBar: some View {
         VStack(spacing: 10) {
-            if !clusters.isEmpty {
+            if tool == .erase {
+                HStack(spacing: 8) {
+                    Button { onUndo() } label: {
+                        Label("Undo", systemImage: "arrow.uturn.backward")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Color.white.opacity(0.18), in: Capsule())
+                    }
+                    .disabled(!canUndo)
+                    Button { onDeleteInactive() } label: {
+                        Text("Delete Other Colors")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Color.white.opacity(0.18), in: Capsule())
+                    }
+                    Button { onClearActive() } label: {
+                        Text("Clear Active")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Color.coral, in: Capsule())
+                    }
+                    Spacer()
+                }
+            } else if !clusters.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(clusters) { c in
@@ -351,15 +490,15 @@ struct WallScannerFullScreenView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ForEach(WallScannerView.CanvasTool.allCases) { item in
                     Button { tool = item } label: {
                         Text(item.rawValue)
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(tool == item ? Color.ink : .white)
-                            .padding(.horizontal, 12)
+                            .foregroundStyle(tool == item ? (item == .erase ? .white : Color.ink) : .white)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 8)
-                            .background(tool == item ? Color.lime : Color.white.opacity(0.16), in: Capsule())
+                            .background(tool == item ? (item == .erase ? Color.coral : Color.lime) : Color.white.opacity(0.16), in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -367,12 +506,14 @@ struct WallScannerFullScreenView: View {
                 Button("Save") { onSave() }
                     .font(.subheadline.weight(.heavy))
                     .foregroundStyle(Color.ink)
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 16)
                     .padding(.vertical, 8)
                     .background(Color.lime, in: Capsule())
             }
 
-            Text("Pinch to zoom · double-tap to zoom · tap holds to \(tool == .toggle ? "toggle" : (tool == .addHold ? "add" : "calibrate T-nuts"))")
+            Text(tool == .erase
+                 ? "Swipe across holds to mass-delete · pinch with 2 fingers to zoom"
+                 : "Pinch to zoom · double-tap to zoom · tap holds to \(tool == .toggle ? "toggle" : (tool == .addHold ? "add" : "calibrate T-nuts"))")
                 .font(.caption2)
                 .foregroundStyle(.white.opacity(0.65))
         }
@@ -381,5 +522,81 @@ struct WallScannerFullScreenView: View {
         .padding(.bottom, 34)
         .background(LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .top, endPoint: .bottom))
         .transition(.opacity)
+    }
+}
+
+/// Zoomed close-up verification sheet for a single scanned hold: confirm the crop, pick its grip type,
+/// toggle Start candidate, or exclude it from the route.
+struct ScannedHoldCloseUpInspector: View {
+    let hold: ScannedHold
+    let crop: UIImage?
+    var onUpdateType: (String) -> Void
+    var onToggleStart: () -> Void
+    var onRemove: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedType: String = "Crimp"
+    @State private var isStart: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                if let crop {
+                    Image(uiImage: crop)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 190, height: 190)
+                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Color.lime, lineWidth: 3))
+                        .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Eyebrow("Hold grip type")
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(GripType.allCases) { grip in
+                                Button {
+                                    selectedType = grip.rawValue
+                                    onUpdateType(grip.rawValue)
+                                } label: {
+                                    ChipLabel(text: grip.rawValue, selected: selectedType.caseInsensitiveCompare(grip.rawValue) == .orderedSame)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Toggle("Mark as Start hold", isOn: $isStart)
+                        .font(.subheadline.weight(.semibold))
+                        .tint(.ink)
+                        .onChange(of: isStart) { _, _ in onToggleStart() }
+                }
+                .card()
+
+                Button(role: .destructive) {
+                    onRemove()
+                    dismiss()
+                } label: {
+                    Label("Not part of route — remove hold", systemImage: "xmark.circle")
+                }
+                .buttonStyle(OutlineButtonStyle(compact: true))
+
+                Spacer()
+            }
+            .padding(16)
+            .background(Color.paper.ignoresSafeArea())
+            .navigationTitle("Hold Close-Up")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.fontWeight(.bold)
+                }
+            }
+            .onAppear {
+                selectedType = hold.holdType
+                isStart = hold.isStartCandidate
+            }
+        }
     }
 }

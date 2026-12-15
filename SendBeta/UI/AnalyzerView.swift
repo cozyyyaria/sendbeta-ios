@@ -26,6 +26,9 @@ struct AnalyzerView: View {
     @State private var fullScreen = false
     @State private var routePhoto: UIImage?
     @State private var showRoutePhotoPreview = false
+    @State private var videoEraseBrush: CGPoint?
+    @State private var videoEraseSnapshot: [ScannedHold]?
+    @State private var videoErasedCount = 0
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -265,30 +268,63 @@ struct AnalyzerView: View {
                 placing: model.placingType,
                 showStance: showStance,
                 detectedHolds: model.showDetectedHolds ? model.detectedWallHolds.filter(\.inActiveRoute) : [],
-                editingHolds: model.editingWallHolds
+                editingHolds: model.editingWallHolds,
+                eraseBrushPoint: videoEraseBrush
             )
         }
         .contentShape(Rectangle())
-        .onTapGesture(coordinateSpace: .local) { location in
-            guard rect.contains(location) else { return } // must tap on the video
-            let point = NormPoint(
-                x: min(max((location.x - rect.minX) / rect.width, 0), 1),
-                y: min(max((location.y - rect.minY) / rect.height, 0), 1)
-            )
-            if model.editingWallHolds {
-                model.handleWallHoldTap(at: point)
-                return
-            }
-            guard let type = model.placingType else { return }
-            model.placingType = nil
-            if type == .note {
-                noteDraft = ""
-                notePoint = point
-            } else {
-                model.addMarker(type, at: point, text: nil)
-            }
-        }
-        .allowsHitTesting(model.placingType != nil || model.editingWallHolds) // let taps through when not placing/editing
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .onChanged { value in
+                    guard model.editingWallHolds else { return }
+                    let moved = hypot(value.translation.width, value.translation.height) > 8
+                    if moved {
+                        if videoEraseSnapshot == nil {
+                            videoEraseSnapshot = model.detectedWallHolds
+                            videoErasedCount = 0
+                        }
+                        videoEraseBrush = value.location
+                        guard rect.contains(value.location) else { return }
+                        let pt = NormPoint(
+                            x: min(max((value.location.x - rect.minX) / rect.width, 0), 1),
+                            y: min(max((value.location.y - rect.minY) / rect.height, 0), 1)
+                        )
+                        videoErasedCount += model.eraseWallHolds(near: pt)
+                    }
+                }
+                .onEnded { value in
+                    if let snap = videoEraseSnapshot {
+                        videoEraseBrush = nil
+                        videoEraseSnapshot = nil
+                        let total = videoErasedCount
+                        videoErasedCount = 0
+                        if total > 0 {
+                            Toast.undo("Erased \(total) \(total == 1 ? "hold" : "holds")") {
+                                model.detectedWallHolds = snap
+                            }
+                        }
+                        return
+                    }
+                    guard rect.contains(value.location) else { return }
+                    let point = NormPoint(
+                        x: min(max((value.location.x - rect.minX) / rect.width, 0), 1),
+                        y: min(max((value.location.y - rect.minY) / rect.height, 0), 1)
+                    )
+                    if model.editingWallHolds {
+                        model.handleWallHoldTap(at: point)
+                        return
+                    }
+                    guard let type = model.placingType else { return }
+                    model.placingType = nil
+                    if type == .note {
+                        noteDraft = ""
+                        notePoint = point
+                    } else {
+                        model.addMarker(type, at: point, text: nil)
+                    }
+                }
+        )
+        .allowsHitTesting(model.placingType != nil || model.editingWallHolds) // let taps/drags through when not placing/editing
     }
 
     private var placeholder: some View {
@@ -322,7 +358,7 @@ struct AnalyzerView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Color.ink)
                     Text(model.editingWallHolds
-                         ? "Tap any hold on the video to remove it, or tap empty wall to add one."
+                         ? "Swipe across holds to mass-delete · tap empty wall to add."
                          : "Wrong color or hold? Switch color below or tap Edit.")
                         .font(.caption2)
                         .foregroundStyle(Color.muted)
@@ -847,6 +883,8 @@ struct AnalyzerOverlay: View {
     var detectedHolds: [ScannedHold] = []
     /// Highlights hold boxes with a remove badge when the user is editing detected holds on the video.
     var editingHolds = false
+    /// Active drag-to-erase brush position in screen space while sweeping holds away.
+    var eraseBrushPoint: CGPoint? = nil
 
     private static let bones: [(PoseJoint, PoseJoint)] = [
         (.nose, .neck),
@@ -945,10 +983,17 @@ struct AnalyzerOverlay: View {
                 let text = ctx.resolve(Text("Tap \(what)").font(.system(size: 14, weight: .bold)).foregroundColor(.white))
                 ctx.draw(text, at: CGPoint(x: r.midX, y: r.minY + 40))
             } else if editingHolds {
-                let banner = CGRect(x: r.midX - 135, y: r.minY + 18, width: 270, height: 28)
+                let banner = CGRect(x: r.midX - 145, y: r.minY + 18, width: 290, height: 28)
                 ctx.fill(Path(roundedRect: banner, cornerRadius: 14), with: .color(.black.opacity(0.65)))
-                let text = ctx.resolve(Text("Tap hold to remove · tap wall to add").font(.system(size: 12, weight: .bold)).foregroundColor(.white))
+                let text = ctx.resolve(Text("Swipe to mass-delete · tap wall to add").font(.system(size: 12, weight: .bold)).foregroundColor(.white))
                 ctx.draw(text, at: CGPoint(x: banner.midX, y: banner.midY))
+            }
+
+            if let brush = eraseBrushPoint {
+                let radius: CGFloat = 24
+                let ring = Path(ellipseIn: CGRect(x: brush.x - radius, y: brush.y - radius, width: radius * 2, height: radius * 2))
+                ctx.fill(ring, with: .color(Color.coral.opacity(0.28)))
+                ctx.stroke(ring, with: .color(Color.coral), style: StrokeStyle(lineWidth: 2.5, dash: [5, 4]))
             }
         }
     }

@@ -520,4 +520,18 @@ final class V2FeaturesTests: XCTestCase {
         XCTAssertTrue(yaml.contains("0: jug"))
         XCTAssertTrue(yaml.contains("1: crimp"))
     }
+
+    @MainActor
+    func testMassEraseBrushDeletesMultipleHoldsAndRecordsRejections() {
+        let model = AnalyzerModel()
+        model.detectedWallHolds = [
+            ScannedHold(id: "a", x: 0.20, y: 0.30, w: 0.05, h: 0.05, colorName: "Red", colorHex: 0xFF0000, holdType: "Jug", confidence: 0.9, inActiveRoute: true),
+            ScannedHold(id: "b", x: 0.24, y: 0.32, w: 0.05, h: 0.05, colorName: "Red", colorHex: 0xFF0000, holdType: "Crimp", confidence: 0.9, inActiveRoute: true),
+            ScannedHold(id: "c", x: 0.80, y: 0.70, w: 0.05, h: 0.05, colorName: "Red", colorHex: 0xFF0000, holdType: "Sloper", confidence: 0.9, inActiveRoute: true),
+        ]
+        let erased = model.eraseWallHolds(near: NormPoint(x: 0.22, y: 0.31), radius: 0.06)
+        XCTAssertEqual(erased, 2)
+        XCTAssertEqual(model.detectedWallHolds.map(\.id), ["c"])
+        XCTAssertEqual(model.rejectedHoldPoints.count, 2)
+    }
 }
