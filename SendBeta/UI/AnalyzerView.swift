@@ -47,6 +47,9 @@ struct AnalyzerView: View {
                 // Make sure the video is visible while placing a marker
                 if type != nil { withAnimation { proxy.scrollTo("video", anchor: .top) } }
             }
+            .onChange(of: model.editingWallHolds) { _, editing in
+                if editing { withAnimation { proxy.scrollTo("video", anchor: .top) } }
+            }
         }
         .background(Color.paper)
         .overlay {
@@ -178,7 +181,7 @@ struct AnalyzerView: View {
                 overlay(rect: rect)
                 if !model.hasVideo {
                     placeholder
-                } else if !model.isPlaying && model.placingType == nil {
+                } else if !model.isPlaying && model.placingType == nil && !model.editingWallHolds {
                     Button { model.togglePlay() } label: {
                         Image(systemName: "play.fill")
                             .font(.system(size: 28, weight: .bold))
@@ -255,13 +258,22 @@ struct AnalyzerView: View {
                 timeMs: Int(ms),
                 placing: model.placingType,
                 showStance: showStance,
-                detectedHolds: model.showDetectedHolds ? model.detectedWallHolds.filter(\.inActiveRoute) : []
+                detectedHolds: model.showDetectedHolds ? model.detectedWallHolds.filter(\.inActiveRoute) : [],
+                editingHolds: model.editingWallHolds
             )
         }
         .contentShape(Rectangle())
         .onTapGesture(coordinateSpace: .local) { location in
-            guard let type = model.placingType, rect.contains(location) else { return } // must tap on the video
-            let point = NormPoint(x: (location.x - rect.minX) / rect.width, y: (location.y - rect.minY) / rect.height)
+            guard rect.contains(location) else { return } // must tap on the video
+            let point = NormPoint(
+                x: min(max((location.x - rect.minX) / rect.width, 0), 1),
+                y: min(max((location.y - rect.minY) / rect.height, 0), 1)
+            )
+            if model.editingWallHolds {
+                model.handleWallHoldTap(at: point)
+                return
+            }
+            guard let type = model.placingType else { return }
             model.placingType = nil
             if type == .note {
                 noteDraft = ""
@@ -270,7 +282,7 @@ struct AnalyzerView: View {
                 model.addMarker(type, at: point, text: nil)
             }
         }
-        .allowsHitTesting(model.placingType != nil) // let taps through when not placing
+        .allowsHitTesting(model.placingType != nil || model.editingWallHolds) // let taps through when not placing/editing
     }
 
     private var placeholder: some View {
@@ -293,25 +305,121 @@ struct AnalyzerView: View {
 
     private var detectedHoldsBar: some View {
         let activeCount = model.detectedWallHolds.filter(\.inActiveRoute).count
-        return HStack(spacing: 10) {
-            Image(systemName: "sparkles").foregroundStyle(Color.sbGreen)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Auto-detected \(activeCount) holds on wall")
-                    .font(.caption.weight(.bold))
+        let hasTop = model.markers.contains { $0.type == .top }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles").foregroundStyle(Color.sbGreen)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.editingWallHolds
+                         ? "Editing holds (\(activeCount) active)"
+                         : "Auto-detected \(activeCount) holds on wall")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.ink)
+                    Text(model.editingWallHolds
+                         ? "Tap any hold on the video to remove it, or tap empty wall to add one."
+                         : "Wrong color or hold? Switch color below or tap Edit.")
+                        .font(.caption2)
+                        .foregroundStyle(Color.muted)
+                }
+                Spacer()
+                Button(model.editingWallHolds ? "Done" : "Edit") {
+                    if !model.editingWallHolds {
+                        if model.isPlaying { model.pause(analyze: true) }
+                        model.placingType = nil
+                        model.showDetectedHolds = true
+                    }
+                    model.editingWallHolds.toggle()
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(model.editingWallHolds ? Color.ink : .white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(model.editingWallHolds ? Color.lime : Color.ink, in: Capsule())
+
+                Button(model.showDetectedHolds ? "Hide" : "Show") {
+                    model.showDetectedHolds.toggle()
+                    if !model.showDetectedHolds { model.editingWallHolds = false }
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Color.ink)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.paper, in: Capsule())
+            }
+
+            // Switch detected color route in 1 tap
+            if model.detectedWallClusters.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(model.detectedWallClusters) { cluster in
+                            Button {
+                                model.selectWallCluster(cluster)
+                            } label: {
+                                ChipLabel(
+                                    text: cluster.name,
+                                    selected: model.activeWallClusterId == cluster.id,
+                                    dot: Color(hex: cluster.colorHex)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            // Quick actions to change/remove Top (Finish) hold, clear holds, or save edits to the route
+            HStack(spacing: 8) {
+                Button {
+                    model.startPlacing(.top)
+                } label: {
+                    Label(hasTop ? "Change Top" : "Set Top", systemImage: "flag.checkered")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.gold.opacity(0.35), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if hasTop {
+                    Button {
+                        model.removeMarkers(of: .top)
+                    } label: {
+                        Label("Remove Top", systemImage: "xmark.circle")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color.danger)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.paper, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+
+                if model.linkRoute != nil && model.editingWallHolds {
+                    Button("Save to Route") {
+                        Task { await model.applyDetectedHoldsToLinkedRoute(in: ctx) }
+                        model.editingWallHolds = false
+                    }
+                    .font(.caption2.weight(.bold))
                     .foregroundStyle(Color.ink)
-                Text("Detected from frame 1 of your video")
-                    .font(.caption2)
-                    .foregroundStyle(Color.muted)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.lime, in: Capsule())
+                    .buttonStyle(.plain)
+                }
+
+                Button("Clear holds") {
+                    model.clearDetectedWallHolds()
+                }
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(Color.danger)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.paper, in: Capsule())
+                .buttonStyle(.plain)
             }
-            Spacer()
-            Button(model.showDetectedHolds ? "Hide" : "Show") {
-                model.showDetectedHolds.toggle()
-            }
-            .font(.caption.weight(.bold))
-            .foregroundStyle(Color.ink)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(model.showDetectedHolds ? Color.lime : Color.paper, in: Capsule())
         }
         .card(padding: 12)
     }
@@ -512,6 +620,17 @@ struct AnalyzerView: View {
                         .foregroundStyle(Color.muted)
                 }
                 Spacer()
+                if placed != nil {
+                    Button {
+                        model.removeMarkers(of: type)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(Color.muted)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Remove \(type.label.lowercased()) marker")
+                }
                 Image(systemName: placed != nil ? "checkmark.circle.fill" : "plus.circle")
                     .font(.title3)
                     .foregroundStyle(placed != nil ? Color.sbGreen : Color.muted)
@@ -574,6 +693,8 @@ struct AnalyzerOverlay: View {
     var showStance = false
     /// Optional auto-detected wall holds from frame 1.
     var detectedHolds: [ScannedHold] = []
+    /// Highlights hold boxes with a remove badge when the user is editing detected holds on the video.
+    var editingHolds = false
 
     private static let bones: [(PoseJoint, PoseJoint)] = [
         (.nose, .neck),
@@ -594,16 +715,22 @@ struct AnalyzerOverlay: View {
             let r = videoRect.width > 0 ? videoRect : CGRect(origin: .zero, size: size)
             func pt(_ p: NormPoint) -> CGPoint { CGPoint(x: r.minX + p.x * r.width, y: r.minY + p.y * r.height) }
 
-            // 0. Auto-detected wall holds (subtle outlines beneath skeleton)
+            // 0. Auto-detected wall holds (subtle outlines beneath skeleton; highlighted when editing)
             for hold in detectedHolds {
                 let cx = r.minX + hold.x * r.width
                 let cy = r.minY + hold.y * r.height
-                let hw = max(hold.w * r.width, 14)
-                let hh = max(hold.h * r.height, 14)
+                let hw = max(hold.w * r.width, editingHolds ? 24 : 14)
+                let hh = max(hold.h * r.height, editingHolds ? 24 : 14)
                 let box = CGRect(x: cx - hw / 2, y: cy - hh / 2, width: hw, height: hh)
                 let rounded = Path(roundedRect: box, cornerRadius: 6)
-                ctx.fill(rounded, with: .color(Color(hex: hold.colorHex).opacity(0.16)))
-                ctx.stroke(rounded, with: .color(Color.lime.opacity(0.75)), lineWidth: 1.5)
+                ctx.fill(rounded, with: .color(Color(hex: hold.colorHex).opacity(editingHolds ? 0.28 : 0.16)))
+                ctx.stroke(rounded, with: .color(editingHolds ? Color.coral : Color.lime.opacity(0.75)), lineWidth: editingHolds ? 2.2 : 1.5)
+                if editingHolds {
+                    let badge = Path(ellipseIn: CGRect(x: box.maxX - 8, y: box.minY - 8, width: 16, height: 16))
+                    ctx.fill(badge, with: .color(.coral))
+                    let xMark = ctx.resolve(Text("×").font(.system(size: 11, weight: .heavy)).foregroundColor(.white))
+                    ctx.draw(xMark, at: CGPoint(x: box.maxX, y: box.minY))
+                }
             }
 
             // 1. Hip movement path across the clip
@@ -662,12 +789,17 @@ struct AnalyzerOverlay: View {
                 }
             }
 
-            // 5. Placement hint
+            // 5. Placement / hold-editing hint
             if let placing {
                 ctx.fill(Path(r), with: .color(.black.opacity(0.35)))
                 let what = placing == .note ? "where the note goes" : "the \(placing.label.lowercased()) spot"
                 let text = ctx.resolve(Text("Tap \(what)").font(.system(size: 14, weight: .bold)).foregroundColor(.white))
                 ctx.draw(text, at: CGPoint(x: r.midX, y: r.minY + 40))
+            } else if editingHolds {
+                let banner = CGRect(x: r.midX - 135, y: r.minY + 18, width: 270, height: 28)
+                ctx.fill(Path(roundedRect: banner, cornerRadius: 14), with: .color(.black.opacity(0.65)))
+                let text = ctx.resolve(Text("Tap hold to remove · tap wall to add").font(.system(size: 12, weight: .bold)).foregroundColor(.white))
+                ctx.draw(text, at: CGPoint(x: banner.midX, y: banner.midY))
             }
         }
     }

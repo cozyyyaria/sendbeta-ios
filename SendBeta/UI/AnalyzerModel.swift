@@ -48,8 +48,12 @@ final class AnalyzerModel {
     var lockedClimber: ClimberBox?
     /// Wall holds auto-detected from frame 1 of the climbing video.
     var detectedWallHolds: [ScannedHold] = []
+    var detectedWallClusters: [CandidateCluster] = []
+    var activeWallClusterId: String?
     var detectedWallImage: UIImage?
     var showDetectedHolds = true
+    /// When true, tapping an existing detected hold removes it and tapping empty wall adds a hold.
+    var editingWallHolds = false
     /// Set by the view: lets a saved attempt keep its analysis results without a Save tap.
     @ObservationIgnored var context: ModelContext?
     /// Route whose photo moves can be linked to this video (the saved attempt's, or the preselected one).
@@ -155,7 +159,10 @@ final class AnalyzerModel {
         detectedClimbers = []
         lockedClimber = nil
         detectedWallHolds = []
+        detectedWallClusters = []
+        activeWallClusterId = nil
         detectedWallImage = nil
+        editingWallHolds = false
         autoFallMarkerID = nil
         exactPose = nil
         analysisDone = false
@@ -367,6 +374,8 @@ final class AnalyzerModel {
                 if detectedWallHolds.isEmpty, let wallScan = await AutoWallDetector.detectFromVideoFirstFrame(url: url) {
                     detectedWallImage = wallScan.image
                     detectedWallHolds = wallScan.result.holds
+                    detectedWallClusters = wallScan.result.clusters
+                    activeWallClusterId = wallScan.result.primaryClusterId
                 }
                 let effectiveHolds = holds.isEmpty ? detectedWallHolds.filter(\.inActiveRoute).map { NormPoint(x: $0.x, y: $0.y) } : holds
 
@@ -424,6 +433,79 @@ final class AnalyzerModel {
         }
     }
 
+    // MARK: Editing Auto-Detected Wall Holds
+
+    /// Switches which auto-detected color cluster is active on the video.
+    func selectWallCluster(_ cluster: CandidateCluster) {
+        activeWallClusterId = cluster.id
+        for idx in detectedWallHolds.indices {
+            detectedWallHolds[idx].inActiveRoute = cluster.holdIds.contains(detectedWallHolds[idx].id)
+        }
+        showDetectedHolds = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    /// Taps on the video while `editingWallHolds == true`:
+    /// - If near an active hold, removes it (with Undo).
+    /// - Otherwise, adds a manual hold at `point`.
+    func handleWallHoldTap(at point: NormPoint) {
+        let hitRadius = 0.055
+        if let idx = detectedWallHolds.lastIndex(where: { hold in
+            hold.inActiveRoute && hypot(hold.x - point.x, hold.y - point.y) <= max(hitRadius, max(hold.w, hold.h) * 0.65)
+        }) {
+            let removed = detectedWallHolds[idx]
+            detectedWallHolds.remove(at: idx)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Toast.undo("Hold removed") { [weak self] in
+                self?.detectedWallHolds.append(removed)
+            }
+        } else {
+            let added = ScannedHold(
+                id: "manual-\(UUID().uuidString.prefix(6))",
+                x: point.x,
+                y: point.y,
+                w: 0.06,
+                h: 0.06,
+                colorName: "Custom",
+                colorHex: 0xD9FF52,
+                holdType: "Crimp",
+                confidence: 1.0,
+                isManual: true,
+                inActiveRoute: true
+            )
+            detectedWallHolds.append(added)
+            showDetectedHolds = true
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Toast.show("Hold added")
+        }
+    }
+
+    /// Removes all auto-detected holds on the video (with Undo).
+    func clearDetectedWallHolds() {
+        let previous = detectedWallHolds
+        let prevClusters = detectedWallClusters
+        let prevClusterId = activeWallClusterId
+        guard !previous.isEmpty else { return }
+        detectedWallHolds.removeAll()
+        detectedWallClusters.removeAll()
+        activeWallClusterId = nil
+        editingWallHolds = false
+        Toast.undo("Cleared detected holds") { [weak self] in
+            self?.detectedWallHolds = previous
+            self?.detectedWallClusters = prevClusters
+            self?.activeWallClusterId = prevClusterId
+        }
+    }
+
+    /// Saves the edited detected holds + frame 1 back to the linked route (if any).
+    func applyDetectedHoldsToLinkedRoute(in ctx: ModelContext) async {
+        guard let route = linkRoute, let wallImage = detectedWallImage else { return }
+        let active = detectedWallHolds.filter(\.inActiveRoute)
+        let spatial = RouteSpatialAnalyzer.analyze(holds: active)
+        let steps = RouteSpatialAnalyzer.suggestedSteps(from: spatial)
+        _ = await DataStore.applyScannedPhoto(wallImage, holds: detectedWallHolds, steps: steps, on: route, in: ctx)
+    }
+
     // MARK: Markers
 
     func startPlacing(_ type: BetaMarkerType) {
@@ -431,6 +513,7 @@ final class AnalyzerModel {
             Toast.show("Import a video first, then mark it")
             return
         }
+        editingWallHolds = false
         if placingType == type { // tap again = cancel
             placingType = nil
             return

@@ -401,4 +401,24 @@ final class V2FeaturesTests: XCTestCase {
         // Midpoint at 200ms should sit cleanly halfway between hip y 0.80 and 0.40 -> 0.60
         XCTAssertEqual(bridged[2].hipCenter?.y ?? 0, 0.60, accuracy: 1e-6)
     }
+
+    @MainActor
+    func testAnalyzerWallHoldTapRemovesAddsAndClearsHolds() {
+        let model = AnalyzerModel()
+        let h1 = ScannedHold(id: "h1", x: 0.30, y: 0.40, w: 0.06, h: 0.06, colorName: "Red", colorHex: 0xFF0000, holdType: "Jug", confidence: 0.9, inActiveRoute: true)
+        let h2 = ScannedHold(id: "h2", x: 0.70, y: 0.25, w: 0.06, h: 0.06, colorName: "Blue", colorHex: 0x0000FF, holdType: "Crimp", confidence: 0.9, inActiveRoute: false)
+        model.detectedWallHolds = [h1, h2]
+
+        // Tap on h1 -> removes it
+        model.handleWallHoldTap(at: NormPoint(x: 0.31, y: 0.40))
+        XCTAssertFalse(model.detectedWallHolds.contains(where: { $0.id == "h1" }))
+
+        // Tap empty wall -> adds a new manual hold
+        model.handleWallHoldTap(at: NormPoint(x: 0.50, y: 0.50))
+        XCTAssertTrue(model.detectedWallHolds.contains(where: { $0.isManual && abs($0.x - 0.50) < 1e-6 }))
+
+        // Clear all detected holds
+        model.clearDetectedWallHolds()
+        XCTAssertTrue(model.detectedWallHolds.isEmpty)
+    }
 }

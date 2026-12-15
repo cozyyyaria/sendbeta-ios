@@ -88,15 +88,15 @@ enum SingleClimberTracker {
         return CGRect(x: x, y: y, width: previous.width, height: previous.height)
     }
 
-    /// Expands a Vision rect by padding clamped to [0, 1] so outstretched climbing arms & flags stay inside the ROI.
+    /// Expands a Vision rect by padding strictly clamped inside [0, 1] so outstretched climbing arms & flags stay inside the ROI.
     static func paddedROI(_ rect: CGRect, pad: CGFloat = 0.28) -> CGRect {
         let dx = max(rect.width * pad, 0.08)
         let dy = max(rect.height * pad, 0.08)
-        let x = max(0, rect.minX - dx)
-        let y = max(0, rect.minY - dy)
-        let w = min(1 - x, rect.width + dx * 2)
-        let h = min(1 - y, rect.height + dy * 2)
-        return CGRect(x: x, y: y, width: max(w, 0.15), height: max(h, 0.15))
+        let w = min(1.0, max(rect.width + dx * 2, 0.15))
+        let h = min(1.0, max(rect.height + dy * 2, 0.15))
+        let x = min(max(0, rect.midX - w / 2), 1.0 - w)
+        let y = min(max(0, rect.midY - h / 2), 1.0 - h)
+        return CGRect(x: x, y: y, width: w, height: h)
     }
 
     /// Intersection over Union between two bounding boxes for frame-to-frame lock continuity.
