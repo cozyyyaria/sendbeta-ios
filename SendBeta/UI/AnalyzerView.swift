@@ -24,6 +24,8 @@ struct AnalyzerView: View {
     @State private var confirmLeave = false
     @AppStorage("showStance") private var showStance = false
     @State private var fullScreen = false
+    @State private var routePhoto: UIImage?
+    @State private var showRoutePhotoPreview = false
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -31,11 +33,12 @@ struct AnalyzerView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     header
                     videoCard.id("video")
-                    if !model.detectedWallHolds.isEmpty { detectedHoldsBar }
+                    if !model.detectedWallHolds.isEmpty || model.detectedWallImage != nil { detectedHoldsBar }
                     if model.detectedClimbers.count > 1 { climberLockBar }
                     controls
                     importButton
                     toolsCard
+                    if model.linkRoute?.photoFileName != nil || !model.routeBetaPayload.steps.isEmpty { routePhotoBetaCard }
                     if !model.routeMoves.isEmpty { movesCard }
                     insightCard
                     TechniqueCard(model: model, showStance: $showStance)
@@ -99,6 +102,9 @@ struct AnalyzerView: View {
             model.pendingStartMs = startAtMs
             if savedAttempt == nil { model.linkRoute = route }
             model.start(savedAttempt: savedAttempt, videoURL: videoURL, source: source)
+            if let fileName = (savedAttempt?.route ?? route)?.photoFileName {
+                routePhoto = await MediaFiles.loadPhoto(fileName, maxPixel: 1024)
+            }
         }
         .onDisappear { model.pause(analyze: false) }
         .onChange(of: pickerItem) { _, item in
@@ -367,58 +373,75 @@ struct AnalyzerView: View {
                 }
             }
 
-            // Quick actions to change/remove Top (Finish) hold, clear holds, or save edits to the route
-            HStack(spacing: 8) {
-                Button {
-                    model.startPlacing(.top)
-                } label: {
-                    Label(hasTop ? "Change Top" : "Set Top", systemImage: "flag.checkered")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Color.ink)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.gold.opacity(0.35), in: Capsule())
-                }
-                .buttonStyle(.plain)
+            // Quick actions to use annotations for guided detection, change/remove Top, clear holds, or save to route
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if model.detectedWallImage != nil {
+                        Button {
+                            Task { await model.detectHoldsFromAnnotations() }
+                        } label: {
+                            Label(model.detectingGuidedHolds ? "Scanning…" : "Detect from Annotations", systemImage: "wand.and.stars")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(Color.ink)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.lime, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.detectingGuidedHolds)
+                    }
 
-                if hasTop {
                     Button {
-                        model.removeMarkers(of: .top)
+                        model.startPlacing(.top)
                     } label: {
-                        Label("Remove Top", systemImage: "xmark.circle")
+                        Label(hasTop ? "Change Top" : "Set Top", systemImage: "flag.checkered")
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(Color.danger)
+                            .foregroundStyle(Color.ink)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(Color.paper, in: Capsule())
+                            .background(Color.gold.opacity(0.35), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                }
 
-                Spacer()
-
-                if model.linkRoute != nil && model.editingWallHolds {
-                    Button("Save to Route") {
-                        Task { await model.applyDetectedHoldsToLinkedRoute(in: ctx) }
-                        model.editingWallHolds = false
+                    if hasTop {
+                        Button {
+                            model.removeMarkers(of: .top)
+                        } label: {
+                            Label("Remove Top", systemImage: "xmark.circle")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(Color.danger)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.paper, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(Color.ink)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.lime, in: Capsule())
-                    .buttonStyle(.plain)
-                }
 
-                Button("Clear holds") {
-                    model.clearDetectedWallHolds()
+                    if model.linkRoute != nil && !model.detectedWallHolds.isEmpty {
+                        Button("Sync to Route Photo") {
+                            Task { await model.applyDetectedHoldsToLinkedRoute(in: ctx) }
+                            model.editingWallHolds = false
+                        }
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.ink, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+
+                    if !model.detectedWallHolds.isEmpty {
+                        Button("Clear holds") {
+                            model.clearDetectedWallHolds()
+                        }
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color.danger)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.paper, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
                 }
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(Color.danger)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.paper, in: Capsule())
-                .buttonStyle(.plain)
             }
         }
         .card(padding: 12)
@@ -500,10 +523,31 @@ struct AnalyzerView: View {
     private var toolsCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             Eyebrow("Annotation tools")
-            Text("Mark the movement").font(.headline).foregroundStyle(Color.ink)
-            Text("Pick a marker, then tap the spot on the paused video. Each marker appears at its moment in the clip and fades out after.")
+            Text("Mark the movement & grip").font(.headline).foregroundStyle(Color.ink)
+            Text("Pick a grip (optional) and a marker, then tap the hold on the paused video. Your markers can also guide hold detection.")
                 .font(.subheadline)
                 .foregroundStyle(Color.muted)
+
+            // Grip type selector for video annotations
+            VStack(alignment: .leading, spacing: 6) {
+                Eyebrow("Grip tag for next marker")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button { model.selectedGrip = nil } label: {
+                            ChipLabel(text: "No grip", selected: model.selectedGrip == nil)
+                        }
+                        .buttonStyle(.plain)
+                        ForEach(GripType.allCases) { grip in
+                            Button {
+                                model.selectedGrip = (model.selectedGrip == grip ? nil : grip)
+                            } label: {
+                                ChipLabel(text: grip.rawValue, selected: model.selectedGrip == grip)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
 
             markerRow(1, .start, title: "Start hold", fallback: "Opening position")
             markerRow(2, .crux, title: "Crux hold", fallback: "Hardest move")
@@ -524,7 +568,7 @@ struct AnalyzerView: View {
                 Text("No markers yet.").font(.subheadline).foregroundStyle(Color.muted)
             } else {
                 ForEach(model.markers) { marker in
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Circle().fill(marker.type.color).frame(width: 12, height: 12)
                         Text(Fmt.clock(marker.timeMs))
                             .font(.caption.weight(.bold).monospacedDigit())
@@ -534,6 +578,20 @@ struct AnalyzerView: View {
                             .foregroundStyle(Color.ink)
                             .lineLimit(1)
                         Spacer()
+                        // Tag or change grip on any placed marker
+                        Menu {
+                            Button("No grip") { model.updateMarkerGrip(marker, to: nil) }
+                            ForEach(GripType.allCases) { grip in
+                                Button(grip.rawValue) { model.updateMarkerGrip(marker, to: grip) }
+                            }
+                        } label: {
+                            Text(marker.gripType?.rawValue ?? "+ Grip")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(marker.gripType != nil ? Color.ink : Color.muted)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(marker.gripType != nil ? Color.lime : Color.paper, in: Capsule())
+                        }
                         Button { model.remove(marker) } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(Color.muted)
                         }
@@ -542,6 +600,100 @@ struct AnalyzerView: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { model.jump(to: marker.timeMs) }
+                }
+            }
+        }
+        .card()
+    }
+
+    /// Bridges the route's annotated wall photo & hold close-ups right into the video analyzer.
+    private var routePhotoBetaCard: some View {
+        let payload = model.routeBetaPayload
+        let steps = payload.steps.sorted { $0.stepNumber < $1.stepNumber }
+        let routeMarks = RouteMarks.fromJSON(model.linkRoute?.photoMarks)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Eyebrow("Route photo & hold close-ups")
+                    Text("Picture beta linked to video").font(.headline).foregroundStyle(Color.ink)
+                }
+                Spacer()
+                if routePhoto != nil {
+                    Button(showRoutePhotoPreview ? "Hide photo" : "Show photo") {
+                        withAnimation { showRoutePhotoPreview.toggle() }
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.ink)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.paper, in: Capsule())
+                }
+            }
+
+            if showRoutePhotoPreview, let routePhoto {
+                RoutePhotoCanvas(image: routePhoto, marks: routeMarks, betaPayload: payload, compact: true)
+                    .frame(height: 210)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+
+            if !steps.isEmpty {
+                Text("Pause on a move, then tap a hold card to link it to this moment. Tap a linked hold to jump there.")
+                    .font(.caption)
+                    .foregroundStyle(Color.muted)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(steps) { step in
+                            Button {
+                                if let t = step.linkedVideoTimeMs {
+                                    model.jump(to: t)
+                                } else {
+                                    model.linkBetaStep(step, in: ctx)
+                                }
+                            } label: {
+                                VStack(spacing: 4) {
+                                    if let crop = MediaFiles.loadHoldCrop(step.closeUpFileName) {
+                                        Image(uiImage: crop)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 58, height: 58)
+                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 12)
+                                                    .stroke(step.linkedVideoTimeMs != nil ? Color.lime : Color.line, lineWidth: 2)
+                                            )
+                                    }
+                                    Text(step.shortBadge)
+                                        .font(.caption2.weight(.heavy))
+                                        .foregroundStyle(step.limb.textColor)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(step.limb.badgeColor, in: Capsule())
+                                    Text(step.gripType.rawValue)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Color.ink)
+                                    Text(step.linkedVideoTimeMs.map(Fmt.clock) ?? "Tap to link")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(step.linkedVideoTimeMs != nil ? Color.sbGreen : Color.muted)
+                                }
+                                .padding(8)
+                                .background(Color.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button { model.linkBetaStep(step, in: ctx) } label: {
+                                    Label("Link to \(Fmt.clock(Int(model.positionMs)))", systemImage: "link")
+                                }
+                                if let t = step.linkedVideoTimeMs {
+                                    Button { model.jump(to: t) } label: {
+                                        Label("Jump to \(Fmt.clock(t))", systemImage: "play")
+                                    }
+                                    Button(role: .destructive) { model.unlinkBetaStep(step, in: ctx) } label: {
+                                        Label("Unlink", systemImage: "xmark")
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

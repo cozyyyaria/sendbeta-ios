@@ -20,6 +20,7 @@ struct AnalyzerFullScreen: View {
     // Full-screen inline annotation
     @State private var annotateMode = false
     @State private var activeMarkerType: BetaMarkerType = .crux
+    @State private var activeGrip: GripType? = nil
     @State private var notePoint: NormPoint?
     @State private var noteDraft = ""
 
@@ -102,7 +103,7 @@ struct AnalyzerFullScreen: View {
             Button("Add") {
                 let text = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let point = notePoint, !text.isEmpty {
-                    model.addMarker(.note, at: point, text: text)
+                    model.addMarker(.note, at: point, text: text, gripType: activeGrip)
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -120,7 +121,7 @@ struct AnalyzerFullScreen: View {
             noteDraft = ""
             notePoint = point
         } else {
-            model.addMarker(activeMarkerType, at: point, text: nil)
+            model.addMarker(activeMarkerType, at: point, text: nil, gripType: activeGrip)
         }
     }
 
@@ -264,6 +265,31 @@ struct AnalyzerFullScreen: View {
                         ForEach(BetaMarkerType.allCases, id: \.self) { type in
                             Button { activeMarkerType = type } label: {
                                 ChipLabel(text: type.label, selected: activeMarkerType == type, dot: type.color, dark: true)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("Grip:")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.7))
+                        Button { activeGrip = nil } label: {
+                            Text("None")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(activeGrip == nil ? Color.ink : .white)
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .background(activeGrip == nil ? Color.lime : Color.white.opacity(0.15), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        ForEach(GripType.allCases) { grip in
+                            Button { activeGrip = (activeGrip == grip ? nil : grip) } label: {
+                                Text(grip.rawValue)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(activeGrip == grip ? Color.ink : .white)
+                                    .padding(.horizontal, 9).padding(.vertical, 5)
+                                    .background(activeGrip == grip ? Color.lime : Color.white.opacity(0.15), in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }

@@ -45,20 +45,27 @@ enum BetaMarkerType: String, CaseIterable, Codable, Sendable {
     var single: Bool { self == .start || self == .crux || self == .top || self == .fall }
 }
 
-/// One marker on the video: where (fractions of the frame), when (timeMs) and an optional note.
+/// One marker on the video: where (fractions of the frame), when (timeMs), an optional grip type, and an optional note.
 struct BetaMarker: Identifiable, Hashable {
     let id: Int
     var type: BetaMarkerType
     var point: NormPoint
     var timeMs: Int
     var text: String?
+    var gripType: GripType? = nil
 
-    /// Text drawn on the pin.
+    /// Text drawn on the pin (includes grip type when tagged, e.g. "CRUX · CRIMP").
     var pinLabel: String {
+        let base: String
         if type == .note, let text, !text.trimmingCharacters(in: .whitespaces).isEmpty {
-            return String(text.prefix(20))
+            base = String(text.prefix(20))
+        } else {
+            base = type.label.uppercased()
         }
-        return type.label.uppercased()
+        if let gripType {
+            return "\(base) · \(gripType.rawValue.uppercased())"
+        }
+        return base
     }
 
     private static let fadeInMs = 400
@@ -88,11 +95,14 @@ struct BetaMarker: Identifiable, Hashable {
         var y: Double
         var t: Int?
         var text: String?
+        var grip: String?
     }
 
     static func toJSON(_ list: [BetaMarker]) -> String? {
         guard !list.isEmpty else { return nil }
-        let stored = list.map { Stored(id: $0.id, type: $0.type.rawValue, x: $0.point.x, y: $0.point.y, t: $0.timeMs, text: $0.text) }
+        let stored = list.map {
+            Stored(id: $0.id, type: $0.type.rawValue, x: $0.point.x, y: $0.point.y, t: $0.timeMs, text: $0.text, grip: $0.gripType?.rawValue)
+        }
         guard let data = try? JSONEncoder().encode(stored) else { return nil }
         return String(data: data, encoding: .utf8)
     }
@@ -102,7 +112,8 @@ struct BetaMarker: Identifiable, Hashable {
               let stored = try? JSONDecoder().decode([Stored].self, from: data) else { return [] }
         return stored.enumerated().compactMap { index, s in
             guard let type = BetaMarkerType(rawValue: s.type) else { return nil }
-            return BetaMarker(id: s.id ?? index, type: type, point: NormPoint(x: s.x, y: s.y), timeMs: s.t ?? 0, text: s.text)
+            let grip = s.grip.flatMap { GripType(rawValue: $0) }
+            return BetaMarker(id: s.id ?? index, type: type, point: NormPoint(x: s.x, y: s.y), timeMs: s.t ?? 0, text: s.text, gripType: grip)
         }
     }
 }

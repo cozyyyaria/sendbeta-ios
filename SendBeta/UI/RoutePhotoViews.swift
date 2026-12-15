@@ -291,6 +291,7 @@ struct RoutePhotoEditorView: View {
     @State private var confirmLeave = false
     @State private var loaded = false
     @State private var watching: AppRoute?
+    @State private var runningGuidedScan = false
 
     private enum NotePrompt {
         case add(NormPoint)
@@ -341,6 +342,11 @@ struct RoutePhotoEditorView: View {
                 nextStepNumber: payload.steps.count + 1,
                 defaultLimb: activeLimb ?? .lh,
                 defaultGrip: activeGrip,
+                latestVideoAttempt: route.sortedAttempts.first { $0.videoFileName != nil },
+                onWatchVideo: { attempt, ms in
+                    selectedHold = nil
+                    watching = .analyzerAt(attempt, ms: ms)
+                },
                 onAddStep: { limb, grip, note in
                     addStep(to: hold, limb: limb, grip: grip, note: note)
                 },
@@ -490,6 +496,12 @@ struct RoutePhotoEditorView: View {
                     .foregroundStyle(.white.opacity(0.8))
                 Spacer()
                 Button {
+                    Task { await runGuidedMatchFromAnnotations() }
+                } label: {
+                    Label(runningGuidedScan ? "Matching…" : "Match Holds", systemImage: "wand.and.stars")
+                }
+                .disabled(runningGuidedScan || image == nil || (payload.holds.isEmpty && marks.isEmpty))
+                Button {
                     if let previous = history.popLast() {
                         marks = previous.0
                         payload = previous.1
@@ -599,6 +611,34 @@ struct RoutePhotoEditorView: View {
         update(marks: marks, payload: nextPayload)
     }
 
+    /// Uses the user's annotated holds & Start/Crux/Top marks as seeds to trace exact hold contours
+    /// and find all other matching-color holds on this route photo.
+    private func runGuidedMatchFromAnnotations() async {
+        guard let image else { return }
+        let holdSeeds = payload.holds.map { NormPoint(x: $0.x, y: $0.y) }
+        let markSeeds = marks.map(\.point)
+        let seeds = holdSeeds + markSeeds
+        guard !seeds.isEmpty else { return }
+
+        runningGuidedScan = true
+        let result = await AutoWallDetector.detectGuided(in: image, seedPoints: seeds, cmPerNormUnit: payload.cmPerNormUnit)
+        runningGuidedScan = false
+
+        var nextPayload = payload
+        // Reshape existing holds with newly traced contours and append newly discovered matching holds
+        for detected in result.holds {
+            if let existingIdx = nextPayload.holds.firstIndex(where: { hypot($0.x - detected.x, $0.y - detected.y) <= 0.055 }) {
+                nextPayload.holds[existingIdx].contour = detected.contour
+                nextPayload.holds[existingIdx].colorHex = detected.colorHex
+                nextPayload.holds[existingIdx].colorName = detected.colorName
+            } else {
+                nextPayload.holds.append(detected)
+            }
+        }
+        update(marks: marks, payload: nextPayload)
+        Toast.show("Matched \(result.holds.count) holds from your annotations")
+    }
+
     // MARK: Legacy tag mutations
 
     private func title(for mark: RouteMark?) -> String {
@@ -669,6 +709,8 @@ private struct HoldStepsSheet: View {
     let nextStepNumber: Int
     let defaultLimb: LimbCode
     let defaultGrip: GripType
+    var latestVideoAttempt: Attempt? = nil
+    var onWatchVideo: (Attempt, Int) -> Void = { _, _ in }
     var onAddStep: (LimbCode, GripType, String?) -> Void
     var onDeleteStep: (BetaStep) -> Void
     var onDeleteHold: () -> Void
@@ -725,6 +767,17 @@ private struct HoldStepsSheet: View {
                                         }
                                         if let note = step.note, !note.isEmpty {
                                             Text(note).font(.caption).foregroundStyle(Color.muted)
+                                        }
+                                        if let t = step.linkedVideoTimeMs, let attempt = latestVideoAttempt {
+                                            Button {
+                                                onWatchVideo(attempt, t)
+                                            } label: {
+                                                Label("Watch in video · \(Fmt.clock(t))", systemImage: "play.circle.fill")
+                                                    .font(.caption.weight(.bold))
+                                                    .foregroundStyle(Color.sbGreen)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .padding(.top, 2)
                                         }
                                     }
                                     Spacer()

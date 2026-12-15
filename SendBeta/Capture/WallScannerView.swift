@@ -391,6 +391,8 @@ struct WallScannerView: View {
     @State private var didInitialize = false
     @State private var detectionSourceLabel: String?
     @State private var showFullScreen = false
+    @State private var rejectedPoints: [NormPoint] = []
+    @State private var exportedYOLOURL: URL?
 
     private var scaleRef: WallScaleReference? {
         guard let a = scalePointA, let b = scalePointB else { return nil }
@@ -431,11 +433,11 @@ struct WallScannerView: View {
                     .buttonStyle(OutlineButtonStyle(compact: true))
 
                     if !holds.isEmpty {
-                        Button("Group Color") {
-                            recluster()
-                            Toast.show("Grouped holds by interior color (chalk & wall filtered)")
+                        Button("Match Taps") {
+                            Task { await runGuidedMatch() }
                         }
                         .buttonStyle(OutlineButtonStyle(compact: true))
+                        .disabled(scanning)
                     }
 
                     Button(scanning ? "Detecting…" : "Re-Scan") {
@@ -753,6 +755,22 @@ struct WallScannerView: View {
                 saveRoute(image: image)
             }
             .buttonStyle(DarkButtonStyle())
+
+            if !holds.filter(\.inActiveRoute).isEmpty {
+                if let url = exportedYOLOURL {
+                    ShareLink(item: url) {
+                        Label("Share YOLO-seg Dataset Label", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(OutlineButtonStyle(compact: true))
+                } else {
+                    Button {
+                        exportCurrentYOLO(image: image)
+                    } label: {
+                        Label("Export YOLO-seg Training Labels", systemImage: "doc.badge.arrow.up")
+                    }
+                    .buttonStyle(OutlineButtonStyle(compact: true))
+                }
+            }
         }
     }
 
@@ -776,7 +794,42 @@ struct WallScannerView: View {
             return hypot(hold.x - pt.x, hold.y - pt.y) <= hitR
         }) else { return }
         holds[idx].inActiveRoute.toggle()
+        if !holds[idx].inActiveRoute {
+            rejectedPoints.append(NormPoint(x: holds[idx].x, y: holds[idx].y))
+        }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func runGuidedMatch() async {
+        guard let wallImage else { return }
+        let manualSeeds = holds.filter { $0.isManual && $0.inActiveRoute }.map { NormPoint(x: $0.x, y: $0.y) }
+        let activeSeeds = holds.filter(\.inActiveRoute).map { NormPoint(x: $0.x, y: $0.y) }
+        let seeds = manualSeeds.isEmpty ? activeSeeds : manualSeeds
+        guard !seeds.isEmpty else { return }
+        scanning = true
+        defer { scanning = false }
+
+        let result = await AutoWallDetector.detectGuided(
+            in: wallImage,
+            seedPoints: seeds,
+            rejectedPoints: rejectedPoints,
+            cmPerNormUnit: scaleRef?.cmPerNormUnit
+        )
+        holds = result.holds
+        clusters = result.clusters
+        activeClusterId = result.primaryClusterId
+        tool = .toggle
+        Toast.show("Matched \(result.holds.count) holds from your taps")
+    }
+
+    private func exportCurrentYOLO(image: UIImage) {
+        let active = holds.filter(\.inActiveRoute)
+        if let url = YOLODatasetExporter.exportSingle(image: image, holds: active, routeName: routeName) {
+            exportedYOLOURL = url
+            Toast.show("Exported YOLO-seg labels (\(active.count) holds)")
+        } else {
+            Toast.show("Couldn't export YOLO-seg labels")
+        }
     }
 
     private func handleCanvasTap(at pt: NormPoint) {

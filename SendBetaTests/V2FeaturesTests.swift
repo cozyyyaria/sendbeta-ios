@@ -457,4 +457,67 @@ final class V2FeaturesTests: XCTestCase {
             XCTAssertFalse(path.isEmpty)
         }
     }
+
+    // MARK: - Video Grip Annotations, Guided Detection & YOLO-seg Export
+
+    func testBetaMarkerGripTypeRoundTripsAndFormatsPinLabel() {
+        let markers = [
+            BetaMarker(id: 1, type: .crux, point: NormPoint(x: 0.4, y: 0.3), timeMs: 3200, text: nil, gripType: .crimp),
+            BetaMarker(id: 2, type: .top, point: NormPoint(x: 0.6, y: 0.1), timeMs: 8500, text: nil, gripType: .sloper),
+            BetaMarker(id: 3, type: .start, point: NormPoint(x: 0.3, y: 0.8), timeMs: 0, text: nil, gripType: nil),
+        ]
+        XCTAssertEqual(markers[0].pinLabel, "CRUX · CRIMP")
+        XCTAssertEqual(markers[1].pinLabel, "FINISH · SLOPER")
+        XCTAssertEqual(markers[2].pinLabel, "START")
+
+        let json = BetaMarker.toJSON(markers)
+        XCTAssertEqual(BetaMarker.fromJSON(json), markers)
+    }
+
+    func testGuidedDetectionFindsMatchingHoldsAndIgnoresRejectedSpot() async {
+        // Gray wall with 3 black holds and 1 red hold; user taps ONE black hold and rejects one of the black holds
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 300))
+        let wall = renderer.image { ctx in
+            UIColor(red: 0.68, green: 0.68, blue: 0.66, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+
+            // 3 Black holds
+            UIColor(red: 0.10, green: 0.10, blue: 0.11, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 70, y: 200, width: 32, height: 30))   // seed hold (0.215, 0.716)
+            ctx.fill(CGRect(x: 160, y: 120, width: 34, height: 30))  // matching hold 2 (0.442, 0.45)
+            ctx.fill(CGRect(x: 260, y: 60, width: 32, height: 28))   // rejected hold (0.69, 0.246)
+
+            // 1 Red hold (should NOT be matched when seeded on black)
+            UIColor(red: 0.92, green: 0.15, blue: 0.15, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 310, y: 190, width: 34, height: 32))
+        }
+
+        let seed = NormPoint(x: 86.0 / 400.0, y: 215.0 / 300.0)
+        let rejected = NormPoint(x: 276.0 / 400.0, y: 74.0 / 300.0)
+        let result = await AutoWallDetector.detectGuided(in: wall, seedPoints: [seed], rejectedPoints: [rejected])
+
+        XCTAssertEqual(result.holds.count, 2)
+        XCTAssertTrue(result.holds.allSatisfy { ($0.contour?.count ?? 0) >= 6 })
+    }
+
+    func testYOLODatasetExporterFormatsNormalizedPolygonsAndYAML() {
+        let hold = ScannedHold(
+            id: "h1", x: 0.5, y: 0.4, w: 0.08, h: 0.06,
+            colorName: "Yellow", colorHex: 0xFFE600, holdType: "Crimp", confidence: 0.95,
+            contour: [
+                NormPoint(x: 0.46, y: 0.37),
+                NormPoint(x: 0.54, y: 0.37),
+                NormPoint(x: 0.54, y: 0.43),
+                NormPoint(x: 0.46, y: 0.43),
+            ]
+        )
+        let label = YOLODatasetExporter.formatLabelFile(holds: [hold])
+        let tokens = label.split(separator: " ")
+        XCTAssertEqual(tokens.first, "1") // "crimp" -> class 1
+        XCTAssertEqual(tokens.count, 1 + 4 * 2)
+
+        let yaml = YOLODatasetExporter.formatDataYAML()
+        XCTAssertTrue(yaml.contains("0: jug"))
+        XCTAssertTrue(yaml.contains("1: crimp"))
+    }
 }

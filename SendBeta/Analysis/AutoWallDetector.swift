@@ -77,6 +77,233 @@ enum AutoWallDetector {
         return (image, result)
     }
 
+    /// Annotation-guided hold detection: uses the climber's tapped seed annotations (from video markers,
+    /// route photo steps, or manual holds) to sample the target hold color(s) in CIELAB, trace exact
+    /// hold-shaped contours around every seed, and find ALL matching-color holds across the wall—even
+    /// dark, pale, or shadowed holds missed by generic contrast scanning—while ignoring `rejectedPoints`.
+    static func detectGuided(
+        in image: UIImage,
+        seedPoints: [NormPoint],
+        rejectedPoints: [NormPoint] = [],
+        cmPerNormUnit: Double? = nil
+    ) async -> WallDetectionResult {
+        let quality = WallImageQualityChecker.analyze(image)
+        guard !seedPoints.isEmpty else {
+            return await detect(in: image, cmPerNormUnit: cmPerNormUnit)
+        }
+        let guidedHolds = await Task.detached(priority: .userInitiated) {
+            detectGuidedLocally(in: image, seedPoints: seedPoints, rejectedPoints: rejectedPoints)
+        }.value
+        let (colored, clusters) = HoldColorClusterer.cluster(
+            holds: guidedHolds,
+            in: image,
+            cmPerNormUnit: cmPerNormUnit
+        )
+        // All guided holds match the user's annotated route color, so keep them active
+        let active = colored.map { h -> ScannedHold in
+            var copy = h
+            copy.inActiveRoute = true
+            return copy
+        }
+        return WallDetectionResult(
+            holds: active,
+            clusters: clusters,
+            quality: quality,
+            source: .onDeviceColorContrast,
+            primaryClusterId: clusters.first?.id
+        )
+    }
+
+    /// Pure on-device guided region-grow detector seeded by user annotations.
+    static func detectGuidedLocally(
+        in image: UIImage,
+        seedPoints: [NormPoint],
+        rejectedPoints: [NormPoint] = []
+    ) -> [ScannedHold] {
+        guard let cg = image.cgImage, !seedPoints.isEmpty else { return [] }
+        let targetW = 360
+        let targetH = max(200, Int((Double(cg.height) / Double(max(cg.width, 1))) * Double(targetW)))
+        let bytesPerRow = targetW * 4
+        var rgba = [UInt8](repeating: 0, count: targetH * bytesPerRow)
+
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return [] }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+
+        let pixelCount = targetW * targetH
+        var labs = [HoldColorClusterer.LAB](repeating: .init(l: 50, a: 0, b: 0), count: pixelCount)
+        var sats = [Double](repeating: 0, count: pixelCount)
+        var vals = [Double](repeating: 0, count: pixelCount)
+
+        for y in 0..<targetH {
+            for x in 0..<targetW {
+                let i = y * targetW + x
+                let off = y * bytesPerRow + x * 4
+                let r = Double(rgba[off]) / 255.0
+                let g = Double(rgba[off + 1]) / 255.0
+                let b = Double(rgba[off + 2]) / 255.0
+                let maxC = max(r, g, b), minC = min(r, g, b)
+                labs[i] = HoldColorClusterer.rgbToLab(r: r, g: g, b: b)
+                sats[i] = maxC > 0 ? (maxC - minC) / maxC : 0
+                vals[i] = maxC
+            }
+        }
+
+        // 1. Sample each user annotation seed's interior CIELAB color (preferring non-chalk pixels near the tap)
+        var seedLabs: [HoldColorClusterer.LAB] = []
+        for pt in seedPoints {
+            let cx = min(max(Int((pt.x * Double(targetW)).rounded()), 1), targetW - 2)
+            let cy = min(max(Int((pt.y * Double(targetH)).rounded()), 1), targetH - 2)
+            var lSum = 0.0, aSum = 0.0, bSum = 0.0, n = 0.0
+            var fbL = 0.0, fbA = 0.0, fbB = 0.0, fbN = 0.0
+            for dy in -4...4 {
+                for dx in -4...4 {
+                    let nx = cx + dx, ny = cy + dy
+                    guard nx >= 0, nx < targetW, ny >= 0, ny < targetH else { continue }
+                    let i = ny * targetW + nx
+                    let lab = labs[i]
+                    fbL += lab.l; fbA += lab.a; fbB += lab.b; fbN += 1
+                    // Skip glare/chalk if non-chalk pixels exist at the seed
+                    if vals[i] > 0.88 && sats[i] < 0.14 { continue }
+                    lSum += lab.l; aSum += lab.a; bSum += lab.b; n += 1
+                }
+            }
+            if n > 0 {
+                seedLabs.append(.init(l: lSum / n, a: aSum / n, b: bSum / n))
+            } else if fbN > 0 {
+                seedLabs.append(.init(l: fbL / fbN, a: fbA / fbN, b: fbB / fbN))
+            }
+        }
+        guard !seedLabs.isEmpty else { return [] }
+
+        // 2. Build guided foreground mask: pixels close in CIELAB to any user seed color
+        var mask = [Bool](repeating: false, count: pixelCount)
+        let colorTolerance = 20.0
+        for i in 0..<pixelCount {
+            let lab = labs[i]
+            if seedLabs.contains(where: { HoldColorClusterer.deltaE(lab, $0) <= colorTolerance }) {
+                mask[i] = true
+            }
+        }
+
+        // 3. Connected-component extraction around matching regions
+        var visited = [Bool](repeating: false, count: pixelCount)
+        var queue = [Int]()
+        queue.reserveCapacity(512)
+        var holds: [ScannedHold] = []
+
+        let minArea = max(14, pixelCount / 6500)
+        let maxArea = pixelCount / 10
+
+        for y in 1..<(targetH - 1) {
+            for x in 1..<(targetW - 1) {
+                let start = y * targetW + x
+                guard mask[start], !visited[start] else { continue }
+                visited[start] = true
+                queue.removeAll(keepingCapacity: true)
+                queue.append(start)
+                var head = 0
+
+                var minX = x, maxX = x, minY = y, maxY = y
+                var pixels: [(x: Int, y: Int)] = []
+                pixels.reserveCapacity(128)
+
+                while head < queue.count {
+                    let cur = queue[head]
+                    head += 1
+                    let cy = cur / targetW
+                    let cx = cur - cy * targetW
+                    pixels.append((cx, cy))
+                    if cx < minX { minX = cx }
+                    if cx > maxX { maxX = cx }
+                    if cy < minY { minY = cy }
+                    if cy > maxY { maxY = cy }
+
+                    for n in [cur - 1, cur + 1, cur - targetW, cur + targetW] {
+                        guard n >= 0, n < pixelCount, !visited[n], mask[n] else { continue }
+                        let ny = n / targetW
+                        let nx = n - ny * targetW
+                        if abs(nx - cx) + abs(ny - cy) == 1 {
+                            visited[n] = true
+                            queue.append(n)
+                        }
+                    }
+                }
+
+                let area = pixels.count
+                guard area >= minArea, area <= maxArea else { continue }
+                let bw = maxX - minX + 1
+                let bh = maxY - minY + 1
+                let aspect = Double(max(bw, bh)) / Double(max(min(bw, bh), 1))
+                let fill = Double(area) / Double(max(bw * bh, 1))
+                guard aspect <= 5.0, fill >= 0.18 else { continue }
+
+                var sx = 0.0, sy = 0.0
+                for p in pixels { sx += Double(p.x); sy += Double(p.y) }
+                let cxPx = sx / Double(area)
+                let cyPx = sy / Double(area)
+                let cx = cxPx / Double(targetW)
+                let cy = cyPx / Double(targetH)
+                let wNorm = Double(bw) / Double(targetW)
+                let hNorm = Double(bh) / Double(targetH)
+                guard wNorm >= 0.012, hNorm >= 0.012, wNorm <= 0.30, hNorm <= 0.30 else { continue }
+
+                // Skip holds the user explicitly rejected
+                if rejectedPoints.contains(where: { hypot($0.x - cx, $0.y - cy) <= max(0.04, max(wNorm, hNorm) * 0.6) }) {
+                    continue
+                }
+                if holds.contains(where: { hypot($0.x - cx, $0.y - cy) < min(max($0.w, $0.h), max(wNorm, hNorm)) * 0.35 }) {
+                    continue
+                }
+
+                let contour = extractHoldContour(pixels: pixels, cxPx: cxPx, cyPx: cyPx, width: targetW, height: targetH)
+                let sizeNorm = (wNorm + hNorm) / 2.0
+                let holdType: String = sizeNorm > 0.11 ? "Volume" : (sizeNorm > 0.062 ? "Jug" : (sizeNorm > 0.036 ? "Crimp" : "Foot Chip"))
+                let nearSeed = seedPoints.contains { hypot($0.x - cx, $0.y - cy) <= max(0.05, max(wNorm, hNorm) * 0.7) }
+
+                holds.append(ScannedHold(
+                    id: "guided-\(holds.count + 1)",
+                    x: cx,
+                    y: cy,
+                    w: wNorm,
+                    h: hNorm,
+                    colorName: "Route",
+                    colorHex: 0xD9FF52,
+                    holdType: holdType,
+                    confidence: nearSeed ? 0.99 : 0.88,
+                    isStartCandidate: cy > 0.72,
+                    isManual: nearSeed,
+                    inActiveRoute: true,
+                    contour: contour
+                ))
+            }
+        }
+
+        // Ensure every user seed point has a hold even if it was smaller than minArea
+        for (idx, pt) in seedPoints.enumerated() {
+            let covered = holds.contains { hypot($0.x - pt.x, $0.y - pt.y) <= max(0.045, max($0.w, $0.h) * 0.7) }
+            if !covered {
+                holds.append(ScannedHold(
+                    id: "seed-\(idx + 1)",
+                    x: pt.x, y: pt.y, w: 0.05, h: 0.05,
+                    colorName: "Route", colorHex: 0xD9FF52,
+                    holdType: "Crimp", confidence: 1.0,
+                    isStartCandidate: pt.y > 0.72,
+                    isManual: true, inActiveRoute: true
+                ))
+            }
+        }
+
+        return Array(holds.prefix(120))
+    }
+
     private static func finalize(
         rawHolds: [ScannedHold],
         image: UIImage,

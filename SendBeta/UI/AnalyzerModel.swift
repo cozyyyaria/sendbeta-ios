@@ -34,6 +34,8 @@ final class AnalyzerModel {
     /// 0…1 while a video is being copied into the app on save (nil otherwise).
     var saveProgress: Double?
     var placingType: BetaMarkerType?
+    /// Optional grip type tagged onto newly placed video annotations (e.g. Crimp, Jug, Heel Hook).
+    var selectedGrip: GripType? = nil
 
     // Pose analysis (Apple Vision)
     var clip: ClipAnalysis?
@@ -54,6 +56,16 @@ final class AnalyzerModel {
     var showDetectedHolds = true
     /// When true, tapping an existing detected hold removes it and tapping empty wall adds a hold.
     var editingWallHolds = false
+    /// Hold spots the user explicitly removed so guided re-detection avoids re-flagging them.
+    var rejectedHoldPoints: [NormPoint] = []
+    var detectingGuidedHolds = false
+    /// Incremented whenever the linked route's beta sequence is updated so the view refreshes cleanly.
+    var betaStepsRevision = 0
+
+    var routeBetaPayload: RouteBetaPayload {
+        _ = betaStepsRevision
+        return RouteBetaPayload.decode(linkRoute?.betaSequenceJSON)
+    }
     /// Set by the view: lets a saved attempt keep its analysis results without a Save tap.
     @ObservationIgnored var context: ModelContext?
     /// Route whose photo moves can be linked to this video (the saved attempt's, or the preselected one).
@@ -163,6 +175,7 @@ final class AnalyzerModel {
         activeWallClusterId = nil
         detectedWallImage = nil
         editingWallHolds = false
+        rejectedHoldPoints = []
         autoFallMarkerID = nil
         exactPose = nil
         analysisDone = false
@@ -455,11 +468,14 @@ final class AnalyzerModel {
         }) {
             let removed = detectedWallHolds[idx]
             detectedWallHolds.remove(at: idx)
+            rejectedHoldPoints.append(NormPoint(x: removed.x, y: removed.y))
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             Toast.undo("Hold removed") { [weak self] in
                 self?.detectedWallHolds.append(removed)
+                if !(self?.rejectedHoldPoints.isEmpty ?? true) { self?.rejectedHoldPoints.removeLast() }
             }
         } else {
+            let gripLabel = selectedGrip?.rawValue ?? "Crimp"
             let added = ScannedHold(
                 id: "manual-\(UUID().uuidString.prefix(6))",
                 x: point.x,
@@ -468,7 +484,7 @@ final class AnalyzerModel {
                 h: 0.06,
                 colorName: "Custom",
                 colorHex: 0xD9FF52,
-                holdType: "Crimp",
+                holdType: gripLabel,
                 confidence: 1.0,
                 isManual: true,
                 inActiveRoute: true
@@ -476,8 +492,48 @@ final class AnalyzerModel {
             detectedWallHolds.append(added)
             showDetectedHolds = true
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            Toast.show("Hold added")
+            Toast.show("Hold added (\(gripLabel))")
         }
+    }
+
+    /// Uses the user's video annotations (Start/Crux/Finish/Foot/Heel/Dyno) and manual holds as color/shape
+    /// seeds to guide hold detection on frame 1—reshaping tapped holds and finding all matching holds on the wall.
+    func detectHoldsFromAnnotations() async {
+        guard let wallImage = detectedWallImage else { return }
+        let markerSeeds = markers
+            .filter { $0.type != .fall && $0.type != .rest }
+            .map(\.point)
+        let manualSeeds = detectedWallHolds
+            .filter { $0.isManual && $0.inActiveRoute }
+            .map { NormPoint(x: $0.x, y: $0.y) }
+        let seeds = markerSeeds + manualSeeds
+        guard !seeds.isEmpty else {
+            Toast.show("Place a Start, Crux, Finish, or manual hold first to guide detection")
+            return
+        }
+        detectingGuidedHolds = true
+        let result = await AutoWallDetector.detectGuided(
+            in: wallImage,
+            seedPoints: seeds,
+            rejectedPoints: rejectedHoldPoints
+        )
+        detectingGuidedHolds = false
+
+        // Transfer grip types from placed markers onto the nearest detected holds
+        var enriched = result.holds
+        for m in markers where m.gripType != nil {
+            if let idx = enriched.indices.min(by: {
+                hypot(enriched[$0].x - m.point.x, enriched[$0].y - m.point.y) <
+                hypot(enriched[$1].x - m.point.x, enriched[$1].y - m.point.y)
+            }), hypot(enriched[idx].x - m.point.x, enriched[idx].y - m.point.y) <= 0.08 {
+                enriched[idx].holdType = m.gripType!.rawValue
+            }
+        }
+        detectedWallHolds = enriched
+        detectedWallClusters = result.clusters
+        activeWallClusterId = result.primaryClusterId
+        showDetectedHolds = true
+        Toast.show("Guided scan found \(enriched.count) matching holds from your annotations")
     }
 
     /// Removes all auto-detected holds on the video (with Undo).
@@ -497,13 +553,72 @@ final class AnalyzerModel {
         }
     }
 
-    /// Saves the edited detected holds + frame 1 back to the linked route (if any).
+    /// Saves the edited detected holds + frame 1 + Start/Crux/Finish/Grip annotations back to the linked route.
     func applyDetectedHoldsToLinkedRoute(in ctx: ModelContext) async {
         guard let route = linkRoute, let wallImage = detectedWallImage else { return }
         let active = detectedWallHolds.filter(\.inActiveRoute)
         let spatial = RouteSpatialAnalyzer.analyze(holds: active)
-        let steps = RouteSpatialAnalyzer.suggestedSteps(from: spatial)
+        var steps = RouteSpatialAnalyzer.suggestedSteps(from: spatial)
+        // Carry marker grip types & timestamps into matching route steps
+        for m in markers {
+            if let holdIdx = active.indices.min(by: {
+                hypot(active[$0].x - m.point.x, active[$0].y - m.point.y) <
+                hypot(active[$1].x - m.point.x, active[$1].y - m.point.y)
+            }), hypot(active[holdIdx].x - m.point.x, active[holdIdx].y - m.point.y) <= 0.08 {
+                let targetId = active[holdIdx].id
+                if let sIdx = steps.firstIndex(where: { $0.holdId == targetId }) {
+                    if let g = m.gripType { steps[sIdx].gripType = g }
+                    steps[sIdx].linkedVideoTimeMs = m.timeMs
+                }
+            }
+        }
         _ = await DataStore.applyScannedPhoto(wallImage, holds: detectedWallHolds, steps: steps, on: route, in: ctx)
+
+        // Also sync Start / Crux / Finish markers onto route.photoMarks
+        var routeMarks: [RouteMark] = []
+        var nextId = 1
+        for m in markers {
+            let mapped: RouteMarkKind? = switch m.type {
+            case .start: .start
+            case .crux: .crux
+            case .top: .top
+            case .note: .note
+            default: nil
+            }
+            if let mapped {
+                routeMarks.append(RouteMark(id: nextId, kind: mapped, point: m.point, text: m.text ?? m.gripType?.rawValue))
+                nextId += 1
+            }
+        }
+        if !routeMarks.isEmpty {
+            route.photoMarks = RouteMarks.toJSON(routeMarks)
+            try? ctx.save()
+        }
+        betaStepsRevision += 1
+    }
+
+    /// Links a shared-hold route photo `BetaStep` to the current timestamp of this video.
+    func linkBetaStep(_ step: BetaStep, in ctx: ModelContext) {
+        guard hasVideo, let route = linkRoute else { return }
+        if isPlaying { pause(analyze: true) }
+        var payload = RouteBetaPayload.decode(route.betaSequenceJSON)
+        guard let idx = payload.steps.firstIndex(where: { $0.id == step.id }) else { return }
+        payload.steps[idx].linkedVideoTimeMs = Int(positionMs)
+        route.betaSequenceJSON = payload.encode()
+        try? ctx.save()
+        betaStepsRevision += 1
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        Toast.show("Linked \(step.shortBadge) to \(Fmt.clock(Int(positionMs)))")
+    }
+
+    func unlinkBetaStep(_ step: BetaStep, in ctx: ModelContext) {
+        guard let route = linkRoute else { return }
+        var payload = RouteBetaPayload.decode(route.betaSequenceJSON)
+        guard let idx = payload.steps.firstIndex(where: { $0.id == step.id }) else { return }
+        payload.steps[idx].linkedVideoTimeMs = nil
+        route.betaSequenceJSON = payload.encode()
+        try? ctx.save()
+        betaStepsRevision += 1
     }
 
     // MARK: Markers
@@ -522,14 +637,21 @@ final class AnalyzerModel {
         placingType = type
     }
 
-    func addMarker(_ type: BetaMarkerType, at point: NormPoint, text: String?) {
+    func addMarker(_ type: BetaMarkerType, at point: NormPoint, text: String?, gripType: GripType? = nil) {
         if type.single { markers.removeAll { $0.type == type } } // Start/Crux/Finish: one each (moves it)
         let id = (markers.map(\.id).max() ?? 0) + 1
         let time = Int(positionMs)
-        markers.append(BetaMarker(id: id, type: type, point: point, timeMs: time, text: text))
+        let chosenGrip = gripType ?? selectedGrip
+        markers.append(BetaMarker(id: id, type: type, point: point, timeMs: time, text: text, gripType: chosenGrip))
         markers.sort { $0.timeMs < $1.timeMs }
         markersChanged = true
         UIImpactFeedbackGenerator(style: .light).impactOccurred() // the pin and the list show where
+    }
+
+    func updateMarkerGrip(_ marker: BetaMarker, to grip: GripType?) {
+        guard let idx = markers.firstIndex(where: { $0.id == marker.id }) else { return }
+        markers[idx].gripType = grip
+        markersChanged = true
     }
 
     func removeMarkers(of type: BetaMarkerType) {

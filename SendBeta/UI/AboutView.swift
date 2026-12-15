@@ -1,8 +1,12 @@
 import SwiftUI
+import SwiftData
 
 struct AboutView: View {
+    @Query private var routes: [Route]
     private let repoURL = URL(string: "https://github.com/cozyyyaria/SendBeta")!
     @State private var storageUsed: String = "…"
+    @State private var exportedDatasetURL: URL?
+    @State private var exportedDatasetSummary: String?
 
     var body: some View {
         ScrollView {
@@ -53,6 +57,36 @@ struct AboutView: View {
                     Text("Deleting an attempt or route also deletes its video and photo.")
                         .font(.caption)
                         .foregroundStyle(Color.muted)
+                }
+                .card()
+
+                VStack(alignment: .leading, spacing: 12) {
+                    Eyebrow("Hold detector training")
+                    Text("Export your verified route photos & hold polygons in YOLOv8-seg format to train a custom Core ML HoldSeg.mlpackage for your gym.")
+                        .font(.caption)
+                        .foregroundStyle(Color.muted)
+                    if let url = exportedDatasetURL {
+                        if let summary = exportedDatasetSummary {
+                            Text(summary).font(.caption.weight(.semibold)).foregroundStyle(Color.sbGreen)
+                        }
+                        ShareLink(item: url) {
+                            Label("Share YOLO-seg Dataset", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(PrimaryButtonStyle(compact: true))
+                    } else {
+                        Button {
+                            if let res = YOLODatasetExporter.exportDataset(routes: routes) {
+                                exportedDatasetURL = res.url
+                                exportedDatasetSummary = "Ready: \(res.routeCount) routes · \(res.holdCount) polygon holds"
+                                Toast.show("Exported \(res.holdCount) holds across \(res.routeCount) routes")
+                            } else {
+                                Toast.show("Scan or annotate a route photo first to export a dataset")
+                            }
+                        } label: {
+                            Label("Export All Annotated Routes (YOLO-seg)", systemImage: "doc.badge.arrow.up")
+                        }
+                        .buttonStyle(OutlineButtonStyle(compact: true))
+                    }
                 }
                 .card()
 
