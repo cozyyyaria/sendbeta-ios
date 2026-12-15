@@ -155,17 +155,21 @@ struct RoutePhotoCanvas: View {
             }
         }
 
-        // 2. Scanned/manual holds + split/stacked step badges (e.g., 1:LH + 5:LF)
+        // 2. Scanned/manual holds reshaped to their actual hold contour + split/stacked step badges (e.g., 1:LH + 5:LF)
         for hold in holds {
             let p = toScreen(NormPoint(x: hold.x, y: hold.y), rect)
             let stepsForHold = betaPayload.steps(for: hold.id)
             let lifted = dragging && hold.id == touchedHoldID
 
+            // Draw real hold contour silhouette underneath any step badges
+            if hold.contour != nil || stepsForHold.isEmpty {
+                let shape = hold.shapePath(in: rect)
+                ctx.fill(shape, with: .color(Color(hex: hold.colorHex).opacity(hold.inActiveRoute ? 0.28 : 0.12)))
+                ctx.stroke(shape, with: .color(hold.inActiveRoute ? Color.lime : .white.opacity(0.55)), lineWidth: hold.inActiveRoute ? 2 : 1)
+            }
+
             if stepsForHold.isEmpty {
-                let ringR = lifted ? r * 1.15 : (compact ? 7 : 11)
-                let ring = Path(ellipseIn: CGRect(x: p.x - ringR, y: p.y - ringR, width: ringR * 2, height: ringR * 2))
-                ctx.fill(ring, with: .color(Color(hex: hold.colorHex).opacity(0.28)))
-                ctx.stroke(ring, with: .color(hold.inActiveRoute ? Color.lime : .white.opacity(0.7)), lineWidth: 2)
+                continue
             } else if stepsForHold.count == 1, let step = stepsForHold.first {
                 drawStepPill(ctx, at: p, step: step, compact: compact, lifted: lifted)
             } else {

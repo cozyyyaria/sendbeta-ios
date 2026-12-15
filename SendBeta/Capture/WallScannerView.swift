@@ -390,6 +390,7 @@ struct WallScannerView: View {
     @State private var autoGenerateSteps = true
     @State private var didInitialize = false
     @State private var detectionSourceLabel: String?
+    @State private var showFullScreen = false
 
     private var scaleRef: WallScaleReference? {
         guard let a = scalePointA, let b = scalePointB else { return nil }
@@ -450,12 +451,7 @@ struct WallScannerView: View {
                         HStack(spacing: 8) {
                             ForEach(clusters) { c in
                                 Button {
-                                    activeClusterId = c.id
-                                    routeName = c.name
-                                    grade = c.estimatedGrade
-                                    for idx in holds.indices {
-                                        holds[idx].inActiveRoute = c.holdIds.contains(holds[idx].id)
-                                    }
+                                    selectCluster(c)
                                 } label: {
                                     ChipLabel(
                                         text: "\(c.name) · \(c.estimatedGrade)",
@@ -504,6 +500,28 @@ struct WallScannerView: View {
             CameraPicker(mode: .photo, onPhoto: { ui in loadWallImage(ui) })
                 .ignoresSafeArea()
         }
+        .fullScreenCover(isPresented: $showFullScreen) {
+            if let wallImage {
+                WallScannerFullScreenView(
+                    image: wallImage,
+                    holds: $holds,
+                    clusters: clusters,
+                    activeClusterId: $activeClusterId,
+                    tool: $tool,
+                    scalePointA: $scalePointA,
+                    scalePointB: $scalePointB,
+                    scaleKnownCm: $scaleKnownCm,
+                    scanning: scanning,
+                    onTapCanvas: { handleCanvasTap(at: $0) },
+                    onSelectCluster: { selectCluster($0) },
+                    onRescan: { Task { await runHoldScan() } },
+                    onSave: {
+                        showFullScreen = false
+                        saveRoute(image: wallImage)
+                    }
+                )
+            }
+        }
         .onChange(of: selectedItem) { _, newItem in
             Task {
                 if let data = try? await newItem?.loadTransferable(type: Data.self), let ui = UIImage(data: data) {
@@ -536,94 +554,46 @@ struct WallScannerView: View {
     private var wallCanvas: some View {
         ZStack {
             if let wallImage {
-                GeometryReader { geo in
-                    let w = geo.size.width, h = geo.size.height
-                    Image(uiImage: wallImage)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: w, height: h)
-                        .clipped()
-                        .contentShape(Rectangle())
-                        .onTapGesture { loc in
-                            let nx = min(max(Double(loc.x / max(w, 1)), 0), 1)
-                            let ny = min(max(Double(loc.y / max(h, 1)), 0), 1)
-                            handleCanvasTap(at: NormPoint(x: nx, y: ny))
+                WallHoldCanvas(
+                    image: wallImage,
+                    holds: holds,
+                    orderedHolds: spatialSummary.orderedHolds,
+                    scalePointA: scalePointA,
+                    scalePointB: scalePointB,
+                    scaleKnownCm: scaleKnownCm,
+                    onTapPoint: { pt in
+                        if tool == .toggle {
+                            toggleHold(near: pt)
+                        } else {
+                            handleCanvasTap(at: pt)
                         }
-                        .overlay {
-                            // 1. Spatial progression sequence line connecting active holds bottom-to-top
-                            let ordered = spatialSummary.orderedHolds
-                            if ordered.count >= 2 {
-                                Path { path in
-                                    path.move(to: CGPoint(x: ordered[0].x * w, y: ordered[0].y * h))
-                                    for hold in ordered.dropFirst() {
-                                        path.addLine(to: CGPoint(x: hold.x * w, y: hold.y * h))
-                                    }
-                                }
-                                .stroke(Color.white.opacity(0.85), style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
-                                .allowsHitTesting(false)
-                            }
-
-                            // 2. T-nut calibration ruler overlay
-                            if let a = scalePointA {
-                                let pa = CGPoint(x: a.x * w, y: a.y * h)
-                                Circle().fill(Color.gold).frame(width: 12, height: 12).position(pa).allowsHitTesting(false)
-                                if let b = scalePointB {
-                                    let pb = CGPoint(x: b.x * w, y: b.y * h)
-                                    Path { p in p.move(to: pa); p.addLine(to: pb) }
-                                        .stroke(Color.gold, lineWidth: 2.5)
-                                        .allowsHitTesting(false)
-                                    Circle().fill(Color.gold).frame(width: 12, height: 12).position(pb).allowsHitTesting(false)
-                                    Text("\(Int(scaleKnownCm)) cm")
-                                        .font(.caption2.weight(.heavy))
-                                        .foregroundStyle(Color.ink)
-                                        .padding(.horizontal, 6).padding(.vertical, 3)
-                                        .background(Color.gold, in: Capsule())
-                                        .position(x: (pa.x + pb.x) / 2, y: (pa.y + pb.y) / 2 - 14)
-                                        .allowsHitTesting(false)
-                                }
-                            }
-
-                            // 3. Interactive holds (tap to toggle, contextMenu to remove)
-                            let orderLookup = Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($0.element.id, $0.offset + 1) })
-                            ForEach($holds) { $hold in
-                                Button {
-                                    if tool == .calibrateScale {
-                                        handleCanvasTap(at: NormPoint(x: hold.x, y: hold.y))
-                                    } else {
-                                        hold.inActiveRoute.toggle()
-                                    }
-                                } label: {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 8)
-                                            .stroke(hold.inActiveRoute ? Color.lime : Color.white.opacity(0.65),
-                                                    lineWidth: hold.inActiveRoute ? 2.5 : 1)
-                                            .background(hold.inActiveRoute ? Color(hex: hold.colorHex).opacity(0.28) : Color.black.opacity(0.18))
-                                            .frame(
-                                                width: max(CGFloat(hold.w) * w, 30),
-                                                height: max(CGFloat(hold.h) * h, 30)
-                                            )
-                                        if hold.inActiveRoute, let num = orderLookup[hold.id] {
-                                            Text("\(num)")
-                                                .font(.caption2.weight(.heavy))
-                                                .foregroundStyle(Color.ink)
-                                                .padding(.horizontal, 5).padding(.vertical, 2)
-                                                .background(Color.lime, in: Capsule())
-                                        }
-                                    }
-                                }
-                                .contextMenu {
-                                    Button(role: .destructive) {
-                                        holds.removeAll { $0.id == hold.id }
-                                    } label: {
-                                        Label("Remove Hold", systemImage: "trash")
-                                    }
-                                }
-                                .position(x: CGFloat(hold.x) * w, y: CGFloat(hold.y) * h)
-                            }
-                        }
-                }
-                .aspectRatio(4 / 3, contentMode: .fit)
+                    }
+                )
+                .frame(height: 360)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(alignment: .topTrailing) {
+                    Button { showFullScreen = true } label: {
+                        Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(Color.black.opacity(0.65), in: Capsule())
+                    }
+                    .padding(10)
+                    .accessibilityLabel("Open wall scanner full screen")
+                }
+                .overlay(alignment: .bottomLeading) {
+                    if !holds.isEmpty {
+                        Text("\(holds.filter(\.inActiveRoute).count) active · \(holds.count) scanned")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.black.opacity(0.65), in: Capsule())
+                            .padding(10)
+                    }
+                }
             } else {
                 VStack(spacing: 12) {
                     PhotosPicker(selection: $selectedItem, matching: .images) {
@@ -788,19 +758,40 @@ struct WallScannerView: View {
 
     // MARK: - Actions
 
+    private func selectCluster(_ c: CandidateCluster) {
+        activeClusterId = c.id
+        if targetRoute == nil {
+            routeName = c.name
+            grade = c.estimatedGrade
+        }
+        for idx in holds.indices {
+            holds[idx].inActiveRoute = c.holdIds.contains(holds[idx].id)
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func toggleHold(near pt: NormPoint) {
+        guard let idx = holds.lastIndex(where: { hold in
+            let hitR = max(0.032, max(hold.w, hold.h) * 0.65)
+            return hypot(hold.x - pt.x, hold.y - pt.y) <= hitR
+        }) else { return }
+        holds[idx].inActiveRoute.toggle()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
     private func handleCanvasTap(at pt: NormPoint) {
         switch tool {
         case .addHold:
             holds.append(ScannedHold(
                 id: "manual-\(UUID().uuidString.prefix(6))",
-                x: pt.x, y: pt.y, w: 0.06, h: 0.06,
+                x: pt.x, y: pt.y, w: 0.055, h: 0.055,
                 colorName: "Custom", colorHex: 0xD9FF52,
                 holdType: "Crimp", confidence: 1.0,
                 isManual: true, inActiveRoute: true
             ))
             recluster()
-            grade = spatialSummary.estimatedGrade
-            Toast.show("Hold added (long-press any hold to remove)")
+            if targetRoute == nil { grade = spatialSummary.estimatedGrade }
+            Toast.show("Hold added")
         case .calibrateScale:
             if scalePointA == nil || scalePointB != nil {
                 scalePointA = pt
@@ -813,7 +804,7 @@ struct WallScannerView: View {
                 }
             }
         case .toggle:
-            break
+            toggleHold(near: pt)
         }
     }
 

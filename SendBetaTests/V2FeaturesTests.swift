@@ -421,4 +421,40 @@ final class V2FeaturesTests: XCTestCase {
         model.clearDetectedWallHolds()
         XCTAssertTrue(model.detectedWallHolds.isEmpty)
     }
+
+    func testAutoWallDetectorExtractsHoldContoursAndSeparatesTouchingDifferentColorHolds() async {
+        // Two-tone wall (light left panel + shadowed right panel) with touching red + blue holds and a small foot chip
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 480, height: 360))
+        let wall = renderer.image { ctx in
+            UIColor(red: 0.72, green: 0.71, blue: 0.69, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 360))
+            UIColor(red: 0.45, green: 0.45, blue: 0.44, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 240, y: 0, width: 240, height: 360))
+
+            // Touching Red jug + Blue jug (adjacent rectangles with zero gap)
+            UIColor(red: 0.92, green: 0.10, blue: 0.10, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 100, y: 140, width: 42, height: 38))
+            UIColor(red: 0.10, green: 0.35, blue: 0.95, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 142, y: 140, width: 42, height: 38))
+
+            // Bright yellow hold on the shadowed right panel
+            UIColor(red: 0.96, green: 0.85, blue: 0.08, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 320, y: 90, width: 36, height: 32))
+
+            // Small yellow foot chip on the shadowed right panel
+            ctx.fill(CGRect(x: 330, y: 260, width: 14, height: 12))
+        }
+
+        let result = await AutoWallDetector.detect(in: wall, remoteEndpoint: nil)
+        // Should detect all 4 holds (separating the touching red and blue holds + catching the small foot chip)
+        XCTAssertGreaterThanOrEqual(result.holds.count, 4)
+        XCTAssertGreaterThanOrEqual(result.clusters.count, 3)
+
+        // Every detected hold should have a reshaped polygon contour with >= 6 points and a valid Path
+        for hold in result.holds {
+            XCTAssertGreaterThanOrEqual(hold.contour?.count ?? 0, 6)
+            let path = hold.shapePath(in: CGRect(x: 0, y: 0, width: 400, height: 300))
+            XCTAssertFalse(path.isEmpty)
+        }
+    }
 }

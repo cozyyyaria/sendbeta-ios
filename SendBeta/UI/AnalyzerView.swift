@@ -715,21 +715,18 @@ struct AnalyzerOverlay: View {
             let r = videoRect.width > 0 ? videoRect : CGRect(origin: .zero, size: size)
             func pt(_ p: NormPoint) -> CGPoint { CGPoint(x: r.minX + p.x * r.width, y: r.minY + p.y * r.height) }
 
-            // 0. Auto-detected wall holds (subtle outlines beneath skeleton; highlighted when editing)
+            // 0. Auto-detected wall holds reshaped to their actual hold contours (beneath skeleton)
             for hold in detectedHolds {
-                let cx = r.minX + hold.x * r.width
-                let cy = r.minY + hold.y * r.height
-                let hw = max(hold.w * r.width, editingHolds ? 24 : 14)
-                let hh = max(hold.h * r.height, editingHolds ? 24 : 14)
-                let box = CGRect(x: cx - hw / 2, y: cy - hh / 2, width: hw, height: hh)
-                let rounded = Path(roundedRect: box, cornerRadius: 6)
-                ctx.fill(rounded, with: .color(Color(hex: hold.colorHex).opacity(editingHolds ? 0.28 : 0.16)))
-                ctx.stroke(rounded, with: .color(editingHolds ? Color.coral : Color.lime.opacity(0.75)), lineWidth: editingHolds ? 2.2 : 1.5)
+                let shape = hold.shapePath(in: r)
+                ctx.fill(shape, with: .color(Color(hex: hold.colorHex).opacity(editingHolds ? 0.30 : 0.18)))
+                ctx.stroke(shape, with: .color(editingHolds ? Color.coral : Color.lime.opacity(0.85)), lineWidth: editingHolds ? 2.2 : 1.6)
                 if editingHolds {
-                    let badge = Path(ellipseIn: CGRect(x: box.maxX - 8, y: box.minY - 8, width: 16, height: 16))
+                    let bx = r.minX + (hold.x + hold.w / 2) * r.width
+                    let by = r.minY + (hold.y - hold.h / 2) * r.height
+                    let badge = Path(ellipseIn: CGRect(x: bx - 8, y: by - 8, width: 16, height: 16))
                     ctx.fill(badge, with: .color(.coral))
                     let xMark = ctx.resolve(Text("×").font(.system(size: 11, weight: .heavy)).foregroundColor(.white))
-                    ctx.draw(xMark, at: CGPoint(x: box.maxX, y: box.minY))
+                    ctx.draw(xMark, at: CGPoint(x: bx, y: by))
                 }
             }
 

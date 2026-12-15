@@ -57,6 +57,41 @@ struct ScannedHold: Identifiable, Codable, Hashable, Sendable {
     var isStartCandidate: Bool = false
     var isManual: Bool = false
     var inActiveRoute: Bool = true
+    /// Optional normalized polygon outline hugging the real hold shape (0...1 in image coordinates).
+    var contour: [NormPoint]? = nil
+
+    /// Builds a smooth closed Path reshaped to match the hold's detected contour (or an organic oval fallback).
+    func shapePath(in rect: CGRect) -> Path {
+        if let pts = contour, pts.count >= 3 {
+            let screenPts = pts.map { CGPoint(x: rect.minX + $0.x * rect.width, y: rect.minY + $0.y * rect.height) }
+            return Self.smoothClosedPath(points: screenPts)
+        }
+        let cx = rect.minX + x * rect.width
+        let cy = rect.minY + y * rect.height
+        let hw = max(w * rect.width, 22)
+        let hh = max(h * rect.height, 22)
+        return Path(ellipseIn: CGRect(x: cx - hw / 2, y: cy - hh / 2, width: hw, height: hh))
+    }
+
+    /// Smooth closed quadratic-curve spline passing cleanly around a hold's boundary points.
+    static func smoothClosedPath(points: [CGPoint]) -> Path {
+        var path = Path()
+        guard points.count >= 3 else { return path }
+        let n = points.count
+        let startMid = CGPoint(
+            x: (points[n - 1].x + points[0].x) / 2,
+            y: (points[n - 1].y + points[0].y) / 2
+        )
+        path.move(to: startMid)
+        for i in 0..<n {
+            let cur = points[i]
+            let next = points[(i + 1) % n]
+            let mid = CGPoint(x: (cur.x + next.x) / 2, y: (cur.y + next.y) / 2)
+            path.addQuadCurve(to: mid, control: cur)
+        }
+        path.closeSubpath()
+        return path
+    }
 }
 
 /// Ordered move in a route's beta sequence. Multiple steps may reference the same `holdId`.
