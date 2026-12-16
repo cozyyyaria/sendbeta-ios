@@ -1,12 +1,19 @@
 import SwiftUI
 import SwiftData
 
+enum HoldDrawTool: String, CaseIterable, Identifiable {
+    case wand = "Tap Hold"
+    case lasso = "Draw"
+    case circle = "Circle"
+    var id: String { rawValue }
+}
+
 /// A route photo with interactive hold outlines & beta drawn on a native SwiftUI Canvas:
-/// - Renders exact hold polygon contours (`ScannedHold.shapePath`) with Crux-style role colors
-///   (Start = green double ring, Hand = lime, Foot = blue, Finish = coral double ring) and sequence numbers.
+/// - Renders exact hold polygon contours (`ScannedHold.shapePath`) with Crux-style crisp white outlines
+///   (Start = green double ring, Hand = crisp white, Foot = blue, Finish = coral double ring) and sequence numbers.
+/// - Supports Crux-style single-hold Magic Wand tap, Freehand Lasso trace, and Tap/Drag Circle stamping.
 /// - Supports background wall dimming (`dimBackground`) so active route holds pop at 100% brightness.
 /// - Uses true polygon hit-testing (`hold.contains(screenPoint:in:)`) with smooth pinch-to-zoom & pan.
-/// - Supports shared-hold limb sequencing (`1:LH`, `5:LF`) and legacy `RouteMark` tags.
 struct RoutePhotoCanvas: View {
     let image: UIImage?
     let marks: [RouteMark]
@@ -15,23 +22,29 @@ struct RoutePhotoCanvas: View {
     var editable = false
     var dimBackground = false
     var allowZoom = false
+    var drawTool: HoldDrawTool = .wand
     var tool: RouteMarkKind? = nil
     var activeRole: HoldRole? = nil
     var activeLimb: LimbCode? = nil
     var onPlace: (RouteMarkKind, NormPoint) -> Void = { _, _ in }
     var onPlaceRoleHold: (HoldRole, NormPoint) -> Void = { _, _ in }
+    var onFinishLasso: ([NormPoint]) -> Void = { _ in }
+    var onFinishCircle: (NormPoint, Double, Double) -> Void = { _, _, _ in }
     var onPlaceHoldStep: (NormPoint) -> Void = { _ in }
     var onTapHold: (ScannedHold) -> Void = { _ in }
     var onMoveHold: (ScannedHold, NormPoint) -> Void = { _, _ in }
     var onTapMark: (RouteMark) -> Void = { _ in }
     var onMoveMark: (RouteMark, NormPoint) -> Void = { _, _ in }
 
-    // Drag state
+    // Drag / Freehand / Circle state
     @State private var began = false
     @State private var touchedMarkID: Int?
     @State private var touchedHoldID: String?
     @State private var dragging = false
     @State private var dragPoint: NormPoint?
+    @State private var lassoPoints: [NormPoint] = []
+    @State private var circleCenter: NormPoint?
+    @State private var circleRadiusScreen: CGFloat = 0
 
     // Zoom & pan state (enabled when allowZoom == true)
     @State private var zoom: CGFloat = 1
@@ -189,6 +202,44 @@ struct RoutePhotoCanvas: View {
         DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { value in
                 guard !pinching else { return }
+
+                // Freehand Lasso drawing mode (Crux trace-around-hold)
+                if activeRole != nil && drawTool == .lasso {
+                    guard rect.contains(value.location) else { return }
+                    let pt = toPoint(value.location, rect)
+                    if let last = lassoPoints.last {
+                        let lastScr = toScreen(last, rect)
+                        if hypot(value.location.x - lastScr.x, value.location.y - lastScr.y) >= 4 {
+                            lassoPoints.append(pt)
+                        }
+                    } else {
+                        lassoPoints = [pt]
+                    }
+                    return
+                }
+
+                // Circle Stamp mode (tap for quick foot chip or drag outward to exact diameter)
+                if activeRole != nil && drawTool == .circle {
+                    if !began {
+                        began = true
+                        touchedHoldID = holdID(at: value.startLocation, rect)
+                        if touchedHoldID == nil, rect.contains(value.startLocation) {
+                            circleCenter = toPoint(value.startLocation, rect)
+                            circleRadiusScreen = 0
+                        }
+                    }
+                    if touchedHoldID != nil {
+                        let dist = hypot(value.translation.width, value.translation.height)
+                        if !dragging && dist > 10 { dragging = true }
+                        if dragging { dragPoint = toPoint(value.location, rect) }
+                    } else if let c = circleCenter {
+                        let cScr = toScreen(c, rect)
+                        circleRadiusScreen = hypot(value.location.x - cScr.x, value.location.y - cScr.y)
+                    }
+                    return
+                }
+
+                // Default Magic Wand / Limbs / Inspect mode
                 if !began {
                     began = true
                     touchedHoldID = holdID(at: value.startLocation, rect)
@@ -216,12 +267,41 @@ struct RoutePhotoCanvas: View {
                     touchedMarkID = nil
                     dragging = false
                     dragPoint = nil
+                    lassoPoints = []
+                    circleCenter = nil
+                    circleRadiusScreen = 0
                     if panning {
                         offsetAtStart = offset
                         panning = false
                     }
                 }
                 guard !pinching, !panning else { return }
+
+                // Complete Freehand Lasso loop
+                if activeRole != nil && drawTool == .lasso {
+                    if lassoPoints.count >= 5 {
+                        onFinishLasso(lassoPoints)
+                    } else if let hid = holdID(at: value.location, rect),
+                              let hold = betaPayload.holds.first(where: { $0.id == hid }) {
+                        onTapHold(hold)
+                    }
+                    return
+                }
+
+                // Complete Circle Stamp (either tap-to-stamp or drag-to-size)
+                if activeRole != nil && drawTool == .circle {
+                    if let hid = touchedHoldID, let hold = betaPayload.holds.first(where: { $0.id == hid }) {
+                        if dragging, let p = dragPoint { onMoveHold(hold, p) } else { onTapHold(hold) }
+                    } else if let center = circleCenter {
+                        let minSide = min(rect.width, rect.height)
+                        let defaultR = minSide * (activeRole == .foot ? 0.022 : 0.030)
+                        let rScr = circleRadiusScreen >= 8 ? circleRadiusScreen : defaultR
+                        let rx = Double(rScr / max(rect.width, 1))
+                        let ry = Double(rScr / max(rect.height, 1))
+                        onFinishCircle(center, rx, ry)
+                    }
+                    return
+                }
 
                 if let hid = touchedHoldID, let hold = betaPayload.holds.first(where: { $0.id == hid }) {
                     if dragging, let p = dragPoint { onMoveHold(hold, p) } else { onTapHold(hold) }
@@ -313,15 +393,19 @@ struct RoutePhotoCanvas: View {
             let role = hold.effectiveRole
             let shape = hold.shapePath(in: rect)
 
-            // Crisp white outline hugging the hold silhouette (just like Crux) — role color only used as outer accent when explicit
+            // Crisp 2-pass Crux outline: subtle dark outer halo (6pt) + crisp inner solid white stroke (3pt)
             let outlineColor: Color = (hold.role == nil || hold.role == .hand) ? .white : role.strokeColor
+            let innerWidth: CGFloat = lifted ? 3.8 : (compact ? 2.4 : 3.0)
 
-            var strokeCtx = ctx
-            strokeCtx.addFilter(.shadow(color: Color.black.opacity(0.75), radius: lifted ? 6 : 2.5))
-            strokeCtx.stroke(
+            ctx.stroke(
+                shape,
+                with: .color(Color.black.opacity(0.38)),
+                style: StrokeStyle(lineWidth: innerWidth * 2.0, lineCap: .round, lineJoin: .round)
+            )
+            ctx.stroke(
                 shape,
                 with: .color(outlineColor),
-                style: StrokeStyle(lineWidth: lifted ? 3.8 : (compact ? 2.4 : 3.0), lineCap: .round, lineJoin: .round)
+                style: StrokeStyle(lineWidth: innerWidth, lineCap: .round, lineJoin: .round)
             )
 
             // Clean double-tape ring on Start and Finish holds
@@ -364,7 +448,26 @@ struct RoutePhotoCanvas: View {
             }
         }
 
-        // 3. Legacy RouteMarks (Start / Crux / Top / notes / legacy numbered hand & foot marks)
+        // 3. Live freehand lasso or drag-to-size circle preview while drawing
+        if lassoPoints.count >= 2 {
+            var lassoPath = Path()
+            let first = toScreen(lassoPoints[0], rect)
+            lassoPath.move(to: first)
+            for pt in lassoPoints.dropFirst() {
+                lassoPath.addLine(to: toScreen(pt, rect))
+            }
+            ctx.fill(lassoPath, with: .color(Color.lime.opacity(0.16)))
+            ctx.stroke(lassoPath, with: .color(.white), style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round, dash: [6, 4]))
+        }
+        if let c = circleCenter, circleRadiusScreen >= 4 {
+            let cs = toScreen(c, rect)
+            let rC = circleRadiusScreen
+            let preview = Path(ellipseIn: CGRect(x: cs.x - rC, y: cs.y - rC, width: rC * 2, height: rC * 2))
+            ctx.fill(preview, with: .color(Color.lime.opacity(0.14)))
+            ctx.stroke(preview, with: .color(.white), style: StrokeStyle(lineWidth: 3, dash: [6, 4]))
+        }
+
+        // 4. Legacy RouteMarks (Start / Crux / Top / notes / legacy numbered hand & foot marks)
         let marks = shownMarks
         let numbers = RouteMarks.moveNumbers(marks)
 
@@ -455,12 +558,12 @@ struct RoutePhotoCanvas: View {
     }
 }
 
-/// Full-screen interactive route annotator:
-/// - **Magic Wand Role Mode** (`Start`, `Hand`, `Foot`, `Finish`): tap any hold on the photo to auto-outline its
-///   exact polygon contour and assign its role & sequence number; tap an existing outline to assign/toggle it.
-/// - **Limb Sequence Mode** (`LH`, `RH`, `LF`, `RF`): stamp numbered limb beta steps with grip type & close-ups.
-/// - **Inspect / Notes Mode**: tap any hold to edit its role, close-up, shared steps, or drop Start/Crux/Top/Note tags.
-/// - Includes **Pinch-to-Zoom (up to 6×)**, **Dim Wall (Spotlight)**, **Auto-Detect Wall**, and **Match Holds**.
+/// Full-screen Crux-style interactive route annotator (NO auto-scan):
+/// - **Tap Hold (Magic Wand)**: tap any hold on the photo to snap a crisp white Crux outline around just that hold.
+/// - **Draw (Freehand Lasso)**: trace around any tricky volume or same-color-wall hold with your finger to auto-smooth & close.
+/// - **Circle**: tap or drag outward from center to place an exact true-circle outline (ideal for tiny footholds).
+/// - **Inspect & Beta**: tap any hold to resize, change its role, crop close-up, add limb beta (`LH`/`RH`/`LF`/`RF`), or add notes.
+/// - Includes **Pinch-to-Zoom (up to 6×)**, **Dim Wall (Spotlight)**, **Undo**, and **Clear**.
 struct RoutePhotoEditorView: View {
     let route: Route
 
@@ -468,9 +571,10 @@ struct RoutePhotoEditorView: View {
     @Environment(\.dismiss) private var dismiss
 
     enum EditorTab: String, CaseIterable, Identifiable {
-        case roles = "Wand Roles"
-        case limbs = "Limbs"
-        case tags = "Inspect & Tags"
+        case wand = "Tap Hold"
+        case draw = "Draw"
+        case circle = "Circle"
+        case beta = "Inspect & Beta"
         var id: String { rawValue }
     }
 
@@ -480,7 +584,7 @@ struct RoutePhotoEditorView: View {
     @State private var history: [([RouteMark], RouteBetaPayload)] = []
     @State private var changed = false
 
-    @State private var editorTab: EditorTab = .roles
+    @State private var editorTab: EditorTab = .wand
     @State private var activeRole: HoldRole? = .hand
     @State private var activeLimb: LimbCode? = nil
     @State private var activeGrip: GripType = .crimp
@@ -496,7 +600,23 @@ struct RoutePhotoEditorView: View {
     @State private var confirmLeave = false
     @State private var loaded = false
     @State private var watching: AppRoute?
-    @State private var runningScan = false
+
+    // Whole-photo candidate cache + live CIELAB Match Holds sensitivity slider (12 strict <-> 28 loose)
+    @State private var cachedWallCandidates: [WallHoldCandidate] = []
+    @State private var matchSeedSignatures: [(hold: ScannedHold, signature: HoldColorSignature)] = []
+    @State private var showMatchSlider = false
+    @State private var matchTolerance: Double = 20.0
+    @State private var enforceRouteReach = true
+    @State private var matchingWall = false
+
+    private var currentDrawTool: HoldDrawTool {
+        switch editorTab {
+        case .wand: .wand
+        case .draw: .lasso
+        case .circle: .circle
+        case .beta: .wand
+        }
+    }
 
     private enum NotePrompt {
         case add(NormPoint)
@@ -519,11 +639,14 @@ struct RoutePhotoEditorView: View {
                 editable: true,
                 dimBackground: dimBackground,
                 allowZoom: true,
-                tool: editorTab == .tags ? tagTool : nil,
-                activeRole: editorTab == .roles ? activeRole : nil,
-                activeLimb: editorTab == .limbs ? activeLimb : nil,
+                drawTool: currentDrawTool,
+                tool: editorTab == .beta ? tagTool : nil,
+                activeRole: editorTab == .beta ? nil : activeRole,
+                activeLimb: editorTab == .beta ? activeLimb : nil,
                 onPlace: { kind, point in placeMark(kind, point) },
                 onPlaceRoleHold: { role, point in magicWandAddHold(role: role, at: point) },
+                onFinishLasso: { pts in addLassoHold(points: pts) },
+                onFinishCircle: { center, rx, ry in addCircleHold(center: center, rx: rx, ry: ry) },
                 onPlaceHoldStep: { point in addNewHoldWithStep(at: point) },
                 onTapHold: { hold in handleTapExistingHold(hold) },
                 onMoveHold: { hold, point in moveHold(hold, to: point) },
@@ -533,6 +656,9 @@ struct RoutePhotoEditorView: View {
                 }
             )
             .frame(maxHeight: .infinity)
+            if showMatchSlider {
+                matchSensitivityBar
+            }
             bottomBar
         }
         .background(Color.ink.ignoresSafeArea())
@@ -562,6 +688,12 @@ struct RoutePhotoEditorView: View {
                 },
                 onUpdateRole: { newRole in
                     setRole(newRole, on: hold)
+                },
+                onScaleHold: { factor in
+                    scaleHold(hold, by: factor)
+                },
+                onConvertToCircle: {
+                    convertHoldToCircle(hold)
                 },
                 onToggleActive: {
                     toggleHoldActive(hold)
@@ -673,23 +805,20 @@ struct RoutePhotoEditorView: View {
 
     private var bottomBar: some View {
         VStack(spacing: 10) {
-            // Mode Switcher
+            // Crux-style Mode Switcher: Tap Hold | Draw | Circle | Inspect & Beta
             HStack(spacing: 6) {
                 ForEach(EditorTab.allCases) { tab in
                     Button {
                         editorTab = tab
                         switch tab {
-                        case .roles:
+                        case .wand, .draw, .circle:
                             if activeRole == nil { activeRole = .hand }
                             activeLimb = nil
                             tagTool = nil
-                        case .limbs:
-                            if activeLimb == nil { activeLimb = .lh }
-                            activeRole = nil
-                            tagTool = nil
-                        case .tags:
+                        case .beta:
                             activeRole = nil
                             activeLimb = nil
+                            tagTool = nil
                         }
                     } label: {
                         Text(tab.rawValue)
@@ -705,7 +834,7 @@ struct RoutePhotoEditorView: View {
             .padding(.horizontal, 14)
 
             // Active Tool Strip
-            if editorTab == .roles {
+            if editorTab != .beta {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(HoldRole.allCases) { role in
@@ -725,49 +854,29 @@ struct RoutePhotoEditorView: View {
                     }
                     .padding(.horizontal, 14)
                 }
-            } else if editorTab == .limbs {
+            } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        Button {
+                            activeLimb = nil
+                            tagTool = nil
+                        } label: {
+                            ChipLabel(text: "Inspect / Resize", selected: activeLimb == nil && tagTool == nil, dark: true)
+                        }
+                        .buttonStyle(.plain)
                         ForEach(LimbCode.allCases) { limb in
                             Button {
-                                activeLimb = limb
+                                activeLimb = (activeLimb == limb ? nil : limb)
+                                tagTool = nil
                             } label: {
                                 ChipLabel(text: limb.rawValue, selected: activeLimb == limb, dot: limb.badgeColor, dark: true)
                             }
                             .buttonStyle(.plain)
                         }
-                    }
-                    .padding(.horizontal, 14)
-                }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Text("Grip:")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white.opacity(0.65))
-                        ForEach(GripType.allCases) { grip in
-                            Button { activeGrip = grip } label: {
-                                Text(grip.rawValue)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(activeGrip == grip ? Color.ink : .white.opacity(0.85))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(activeGrip == grip ? Color.lime : Color.white.opacity(0.12), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                }
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        Button { tagTool = nil } label: {
-                            ChipLabel(text: "Inspect Hold", selected: tagTool == nil, dark: true)
-                        }
-                        .buttonStyle(.plain)
                         ForEach([RouteMarkKind.start, .crux, .top, .note], id: \.self) { kind in
                             Button {
                                 tagTool = (tagTool == kind ? nil : kind)
+                                activeLimb = nil
                             } label: {
                                 ChipLabel(text: kind.label, selected: tagTool == kind, dot: kind.color, dark: true)
                             }
@@ -778,21 +887,24 @@ struct RoutePhotoEditorView: View {
                 }
             }
 
-            // Smart Detection & History Actions
-            HStack(spacing: 12) {
-                Text("\(activeHoldCount) active · \(totalMoveCount) \(totalMoveCount == 1 ? "move" : "moves")")
+            // Count, Seeded Match Holds & Undo/Clear Actions
+            HStack(spacing: 14) {
+                Text("\(activeHoldCount) \(activeHoldCount == 1 ? "hold" : "holds") · \(totalMoveCount) \(totalMoveCount == 1 ? "move" : "moves")")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white.opacity(0.8))
                 Spacer()
-                Button {
-                    Task { await runAutoDetectOrMatch() }
-                } label: {
-                    Label(
-                        runningScan ? "Scanning…" : (payload.holds.isEmpty ? "Auto-Scan" : "Match Holds"),
-                        systemImage: "wand.and.stars"
-                    )
+
+                if activeHoldCount > 0 {
+                    Button {
+                        Task { await runSeededMatchHolds() }
+                    } label: {
+                        Label(
+                            matchingWall ? "Matching…" : (showMatchSlider ? "Tune Match" : "Match Holds"),
+                            systemImage: "sparkles"
+                        )
+                    }
+                    .disabled(matchingWall || image == nil)
                 }
-                .disabled(runningScan || image == nil)
 
                 Button {
                     if let previous = history.popLast() {
@@ -801,7 +913,7 @@ struct RoutePhotoEditorView: View {
                         changed = true
                     }
                 } label: {
-                    Image(systemName: "arrow.uturn.backward")
+                    Label("Undo", systemImage: "arrow.uturn.backward")
                 }
                 .disabled(history.isEmpty)
                 .accessibilityLabel("Undo")
@@ -827,16 +939,140 @@ struct RoutePhotoEditorView: View {
         .background(Color.ink)
     }
 
+    private var matchSensitivityBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 10) {
+                Label("Color Match: ΔE \(Int(matchTolerance.rounded()))", systemImage: "slider.horizontal.3")
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(Color.lime)
+                Spacer()
+                Button {
+                    enforceRouteReach.toggle()
+                    applyLiveMatchFilter(recordUndo: false)
+                } label: {
+                    Text(enforceRouteReach ? "Route Reach On" : "Whole Wall")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(enforceRouteReach ? Color.ink : .white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(enforceRouteReach ? Color.lime : Color.white.opacity(0.18), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button("Done") {
+                    withAnimation(.easeInOut(duration: 0.18)) { showMatchSlider = false }
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white.opacity(0.85))
+            }
+
+            HStack(spacing: 8) {
+                Text("12 Strict")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.65))
+                Slider(value: $matchTolerance, in: 12...28, step: 1) { _ in }
+                    .tint(Color.lime)
+                    .onChange(of: matchTolerance) { _, _ in
+                        applyLiveMatchFilter(recordUndo: false)
+                    }
+                Text("28 Loose")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(Color.black.opacity(0.92))
+        .overlay(alignment: .top) { Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1) }
+    }
+
+    /// Scans the whole wall photo once for clean hold candidates (filtering out oversized wall faces),
+    /// extracts eroded-interior chalk-filtered CIELAB signatures from the user's tapped seed holds,
+    /// and enables the live sensitivity slider (`12 strict ↔ 28 loose`).
+    private func runSeededMatchHolds() async {
+        guard let image else { return }
+        if showMatchSlider && !cachedWallCandidates.isEmpty {
+            withAnimation(.easeInOut(duration: 0.18)) { showMatchSlider = false }
+            return
+        }
+
+        let seedHolds = payload.holds.filter { $0.inActiveRoute && !$0.id.hasPrefix("matched-") }
+        guard !seedHolds.isEmpty else {
+            Toast.show("Tap at least 1 hold of your route first")
+            return
+        }
+
+        matchingWall = true
+        defer { matchingWall = false }
+
+        if cachedWallCandidates.isEmpty {
+            cachedWallCandidates = await AutoWallDetector.detectWholeWallCandidates(in: image)
+        }
+        let seedBatch = await Task.detached(priority: .userInitiated) {
+            AutoWallDetector.buildCandidatesWithSignatures(holds: seedHolds, in: image)
+        }.value
+        matchSeedSignatures = seedBatch.map { ($0.hold, $0.signature) }
+
+        applyLiveMatchFilter(recordUndo: true)
+        withAnimation(.easeInOut(duration: 0.2)) { showMatchSlider = true }
+    }
+
+    private func applyLiveMatchFilter(recordUndo: Bool) {
+        guard !matchSeedSignatures.isEmpty else { return }
+        let matched = HoldColorMatcher.matchRouteCandidates(
+            seeds: matchSeedSignatures,
+            candidates: cachedWallCandidates,
+            colorThreshold: matchTolerance,
+            enforceSpatialCoherency: enforceRouteReach
+        )
+
+        // Preserve all user-placed/drawn seed holds; replace only previously auto-matched holds
+        var nextPayload = payload
+        let manualHolds = nextPayload.holds.filter { !$0.id.hasPrefix("matched-") }
+        var merged = manualHolds
+        var addedCount = 0
+
+        for cand in matched {
+            let duplicate = merged.contains { existing in
+                let d = hypot(existing.x - cand.x, existing.y - cand.y)
+                return d <= max(0.032, min(max(existing.w, existing.h), max(cand.w, cand.h)) * 0.65)
+            }
+            if !duplicate {
+                var h = cand
+                h.id = "matched-\(cand.id)"
+                h.role = activeRole ?? .hand
+                h.inActiveRoute = true
+                merged.append(h)
+                addedCount += 1
+            }
+        }
+        nextPayload.holds = merged
+
+        if recordUndo {
+            update(marks: marks, payload: nextPayload)
+            Toast.show(addedCount > 0 ? "Matched \(addedCount) holds · drag slider to fine-tune" : "No extra holds matched at ΔE \(Int(matchTolerance)) — slide right to loosen")
+        } else {
+            payload = nextPayload
+            changed = true
+        }
+    }
+
     private var helperHint: String {
         switch editorTab {
-        case .roles:
-            return "Tap any hold to Magic-Wand outline it as \(activeRole?.rawValue ?? "Hand") · Pinch to zoom · Drag any hold to reposition."
-        case .limbs:
-            return "Tap wall to outline & place \(activeLimb?.rawValue ?? "LH") (\(activeGrip.rawValue)) · Tap existing hold to stack moves or inspect."
-        case .tags:
-            return tagTool == nil
-                ? "Tap any hold outline to inspect close-up, change its Start/Hand/Foot/Finish role, or edit steps."
-                : "Tap wall to drop \(tagTool!.label) pin · Drag any pin or hold to move."
+        case .wand:
+            return "Tap any hold to snap an outline (\(activeRole?.rawValue ?? "Hand")) · Tap outline again to remove · Drag to nudge · Pinch to zoom."
+        case .draw:
+            return "Trace around any hold or volume with your finger to create a smooth \(activeRole?.rawValue ?? "Hand") outline · Pinch to zoom."
+        case .circle:
+            return "Tap a foothold for a crisp circle, or drag outward from center to size it · Drag any outline to move."
+        case .beta:
+            if let limb = activeLimb {
+                return "Tap any hold to stamp \(limb.rawValue) beta step, or tap an existing hold to stack moves."
+            }
+            if let tagTool {
+                return "Tap wall to drop \(tagTool.label) pin · Drag any pin or hold to reposition."
+            }
+            return "Tap any hold outline to resize it, snap to circle, change Start/Hand/Foot/Finish role, or inspect close-up."
         }
     }
 
@@ -844,7 +1080,7 @@ struct RoutePhotoEditorView: View {
 
     private func handleTapExistingHold(_ hold: ScannedHold) {
         switch editorTab {
-        case .roles:
+        case .wand, .draw, .circle:
             guard let role = activeRole else {
                 selectedHold = hold
                 return
@@ -859,9 +1095,10 @@ struct RoutePhotoEditorView: View {
                     nextPayload.holds[idx].sequenceNumber = nextSequenceNumber(in: nextPayload)
                 }
             } else if nextPayload.holds[idx].role == role {
-                // Tapping an active hold with the same role cycles or opens inspector if already sequenced
-                nextPayload.holds[idx].inActiveRoute = false
-                nextPayload.holds[idx].sequenceNumber = nil
+                // Tapping an active hold with the same role removes it cleanly (Crux-style tap-to-toggle)
+                nextPayload.holds.remove(at: idx)
+                nextPayload.steps.removeAll { $0.holdId == hold.id }
+                nextPayload.renumberSteps()
             } else {
                 nextPayload.holds[idx].role = role
                 nextPayload.holds[idx].isStartCandidate = (role == .start)
@@ -872,9 +1109,8 @@ struct RoutePhotoEditorView: View {
             update(marks: marks, payload: nextPayload)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
 
-        case .limbs:
+        case .beta:
             if let limb = activeLimb {
-                // Quick-activate inactive hold + add step, or open sheet if already has steps
                 if !hold.inActiveRoute || payload.steps(for: hold.id).isEmpty {
                     var nextPayload = payload
                     if let idx = nextPayload.holds.firstIndex(where: { $0.id == hold.id }) {
@@ -902,9 +1138,6 @@ struct RoutePhotoEditorView: View {
             } else {
                 selectedHold = hold
             }
-
-        case .tags:
-            selectedHold = hold
         }
     }
 
@@ -1054,33 +1287,52 @@ struct RoutePhotoEditorView: View {
         update(marks: marks, payload: nextPayload)
     }
 
-    /// Runs either full-wall auto-detection (if empty) or guided color matching from tapped seed holds.
-    private func runAutoDetectOrMatch() async {
-        guard let image else { return }
-        runningScan = true
-        defer { runningScan = false }
+    private func addLassoHold(points: [NormPoint]) {
+        let role = activeRole ?? .hand
+        guard var hold = AutoWallDetector.createFreehandHold(points: points, role: role) else { return }
+        var nextPayload = payload
+        if autoNumberHolds { hold.sequenceNumber = nextSequenceNumber(in: nextPayload) }
+        nextPayload.holds.append(hold)
+        update(marks: marks, payload: nextPayload)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
 
-        let activeSeeds = payload.holds.filter(\.inActiveRoute).map { NormPoint(x: $0.x, y: $0.y) } + marks.map(\.point)
-        if activeSeeds.isEmpty {
-            let result = await AutoWallDetector.detect(in: image, cmPerNormUnit: payload.cmPerNormUnit)
-            var nextPayload = payload
-            nextPayload.holds = result.holds
+    private func addCircleHold(center: NormPoint, rx: Double, ry: Double) {
+        let role = activeRole ?? .hand
+        var hold = AutoWallDetector.createCircleHold(center: center, radiusX: rx, radiusY: ry, role: role)
+        var nextPayload = payload
+        if autoNumberHolds { hold.sequenceNumber = nextSequenceNumber(in: nextPayload) }
+        nextPayload.holds.append(hold)
+        update(marks: marks, payload: nextPayload)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func scaleHold(_ hold: ScannedHold, by factor: Double) {
+        var nextPayload = payload
+        if let idx = nextPayload.holds.firstIndex(where: { $0.id == hold.id }) {
+            nextPayload.holds[idx].scale(by: factor)
             update(marks: marks, payload: nextPayload)
-            Toast.show("Outlined \(result.holds.count) holds — tap any hold to assign its role")
-        } else {
-            let result = await AutoWallDetector.detectGuided(in: image, seedPoints: activeSeeds, cmPerNormUnit: payload.cmPerNormUnit)
-            var nextPayload = payload
-            for detected in result.holds {
-                if let existingIdx = nextPayload.holds.firstIndex(where: { hypot($0.x - detected.x, $0.y - detected.y) <= 0.055 }) {
-                    nextPayload.holds[existingIdx].contour = detected.contour
-                    nextPayload.holds[existingIdx].colorHex = detected.colorHex
-                    nextPayload.holds[existingIdx].colorName = detected.colorName
-                } else {
-                    nextPayload.holds.append(detected)
-                }
-            }
+            selectedHold = nextPayload.holds[idx]
+        }
+    }
+
+    private func convertHoldToCircle(_ hold: ScannedHold) {
+        var nextPayload = payload
+        if let idx = nextPayload.holds.firstIndex(where: { $0.id == hold.id }) {
+            let imgW = max(Double(image?.size.width ?? 3), 1)
+            let imgH = max(Double(image?.size.height ?? 4), 1)
+            let avgPx = ((hold.w * imgW) + (hold.h * imgH)) * 0.25
+            let rx = max(avgPx / imgW, 0.014)
+            let ry = max(avgPx / imgH, 0.014)
+            nextPayload.holds[idx].w = rx * 2
+            nextPayload.holds[idx].h = ry * 2
+            nextPayload.holds[idx].contour = ScannedHold.circleContour(
+                center: NormPoint(x: hold.x, y: hold.y),
+                radiusX: rx,
+                radiusY: ry
+            )
             update(marks: marks, payload: nextPayload)
-            Toast.show("Matched \(result.holds.count) matching-color holds")
+            selectedHold = nextPayload.holds[idx]
         }
     }
 
@@ -1158,6 +1410,8 @@ private struct HoldStepsSheet: View {
     var latestVideoAttempt: Attempt? = nil
     var onWatchVideo: (Attempt, Int) -> Void = { _, _ in }
     var onUpdateRole: (HoldRole) -> Void
+    var onScaleHold: (Double) -> Void = { _ in }
+    var onConvertToCircle: () -> Void = {}
     var onToggleActive: () -> Void
     var onAddStep: (LimbCode, GripType, String?) -> Void
     var onDeleteStep: (BetaStep) -> Void
@@ -1213,6 +1467,39 @@ private struct HoldStepsSheet: View {
                                 }
                                 .buttonStyle(.plain)
                             }
+                        }
+                    }
+                    .card()
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Eyebrow("Fine-tune outline")
+                        HStack(spacing: 8) {
+                            Button {
+                                onScaleHold(0.84)
+                            } label: {
+                                Label("Tighter", systemImage: "minus.magnifyingglass")
+                                    .font(.caption.weight(.bold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(OutlineButtonStyle(compact: true))
+
+                            Button {
+                                onScaleHold(1.18)
+                            } label: {
+                                Label("Larger", systemImage: "plus.magnifyingglass")
+                                    .font(.caption.weight(.bold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(OutlineButtonStyle(compact: true))
+
+                            Button {
+                                onConvertToCircle()
+                            } label: {
+                                Label("Circle", systemImage: "circle")
+                                    .font(.caption.weight(.bold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(OutlineButtonStyle(compact: true))
                         }
                     }
                     .card()

@@ -36,7 +36,84 @@ enum SeedData {
 
         seedCommunityIfNeeded(ctx)
         seedCompTeamIfNeeded(gymName: "The Rock Oasis", in: ctx)
+        seedCoachesIfNeeded(gymName: "The Rock Oasis", in: ctx)
         try? ctx.save()
+    }
+
+    /// Seeds a realistic multi-coach staff (Head Coach + Part-Time Assistant Coaches + 1 Pending verification request)
+    /// so gyms immediately see multi-coach shift coverage & verification in action.
+    @MainActor
+    static func seedCoachesIfNeeded(gymName: String, in ctx: ModelContext) {
+        let existing = (try? ctx.fetch(FetchDescriptor<TeamCoachMember>())) ?? []
+        guard !existing.contains(where: { $0.gymName.caseInsensitiveCompare(gymName) == .orderedSame }) else { return }
+
+        let now = Date()
+        let day: TimeInterval = 86_400
+
+        let headCoach = TeamCoachMember(
+            gymName: gymName,
+            fullName: "Ariana Cruz",
+            handle: "cozyyyaria",
+            email: "admin@sendbeta.app",
+            coachRole: "Head Coach",
+            specialty: "Comp Strategy, Movement & Program Lead",
+            availability: "Tue/Thu 5–8 PM · Sat Comps",
+            credentials: "CEC Comp Coach · First Aid & CPR",
+            assignedGroups: ["U15", "U17"],
+            verificationStatus: "Verified",
+            verifiedBy: "Gym Admin",
+            verifiedAt: now - 90 * day,
+            joinedAt: now - 90 * day
+        )
+        let partTimeCoach1 = TeamCoachMember(
+            gymName: gymName,
+            fullName: "Devon Brooks",
+            handle: "coachdevon",
+            email: "coach@sendbeta.app",
+            coachRole: "Part-Time Coach",
+            specialty: "Overhang Power & Coordination",
+            availability: "Mon/Wed 5:30–8 PM · Sub Thu",
+            credentials: "CEC Level 1 · SafeSport Certified",
+            assignedGroups: ["U17"],
+            verificationStatus: "Verified",
+            verifiedBy: "Ariana Cruz",
+            verifiedAt: now - 45 * day,
+            joinedAt: now - 45 * day
+        )
+        let partTimeCoach2 = TeamCoachMember(
+            gymName: gymName,
+            fullName: "Maya Lin",
+            handle: "mayasets",
+            email: "maya@sendbeta.app",
+            coachRole: "Assistant Coach",
+            specialty: "Slab Footwork, Arêtes & Mock Setting",
+            availability: "Thu 6–8 PM · Sun Practice",
+            credentials: "Routesetter L2 · First Aid",
+            assignedGroups: ["U15"],
+            verificationStatus: "Verified",
+            verifiedBy: "Ariana Cruz",
+            verifiedAt: now - 30 * day,
+            joinedAt: now - 30 * day
+        )
+        let pendingCoach = TeamCoachMember(
+            gymName: gymName,
+            fullName: "Samira Haddad",
+            handle: "samira_climbs",
+            email: "samira.coach@example.com",
+            coachRole: "Part-Time Coach",
+            specialty: "Youth Conditioning & Mobility",
+            availability: "Wed 5–7:30 PM · Weekend Sub",
+            credentials: "Kinesiology BSc · First Aid · Background Check ✓",
+            assignedGroups: ["U13", "U15"],
+            verificationStatus: "Pending",
+            verifiedBy: "",
+            verifiedAt: nil,
+            joinedAt: now - 1 * day
+        )
+
+        for c in [headCoach, partTimeCoach1, partTimeCoach2, pendingCoach] {
+            ctx.insert(c)
+        }
     }
 
     /// Seeds realistic comp team data (roster across U15/U17, wall assignments, live & finished mock comps,

@@ -65,30 +65,27 @@ enum AutoWallDetector {
         )
     }
 
-    /// SAM-2 / Crux style "Magic Wand" tap-to-select:
-    /// 1. On iOS 17+, first tries Apple's on-device Neural Engine `VNGenerateForegroundInstanceMaskRequest`
-    ///    on a tight multi-scale crop centered on the tap (isolates 3D volumes, chalked holds, black holds,
-    ///    and holds on painted wall panels).
-    /// 2. Falls back seamlessly to a 512px Sobel-edge-barrier + chroma/shadow-tolerant CIELAB region grower
-    ///    with hole sealing, Moore-Neighbor contour tracing, Douglas-Peucker simplification, and rim padding.
+    /// Crux-style single-hold Magic Wand recognizer:
+    /// Runs in exact pixel-square coordinates on a local patch around the tap using:
+    /// 1. 3×3 Gaussian-smoothed CIELAB + Multi-Channel LAB Sobel gradient (catches both color rims & 3D shadow creases),
+    /// 2. Min-Heap Geodesic Fast Marching (Dijkstra) with strict hue-rotation & shadow-crease barriers (stops wall leaks
+    ///    even for yellow holds on yellow-painted walls, and prevents grabbing adjacent black holds),
+    /// 3. Multi-threshold Boundary-Energy Optimal Cut selection (picks the cut whose perimeter maximizes LAB gradient +
+    ///    local interior-vs-exterior contrast + hold compactness after morphological close+open),
+    /// 4. Moore-Neighbor contour tracing + Douglas-Peucker + Chaikin smoothing + aspect-true rim padding.
     static func segmentSingleHold(
         in image: UIImage,
         at tapPoint: NormPoint,
         role: HoldRole = .hand
     ) -> ScannedHold {
         let upright = image.normalizedUpImage()
-        guard let cg = upright.cgImage else {
-            return fallbackManualHold(at: tapPoint, role: role)
+        guard let cg = upright.cgImage, cg.width >= 32, cg.height >= 32 else {
+            return fallbackManualHold(at: tapPoint, imageSize: upright.size, role: role)
         }
 
-        // Tier 1: Apple Vision Neural Engine instance segmentation on tight crop around tap
-        if let visionHold = segmentWithAppleVisionMask(cgImage: cg, at: tapPoint, role: role) {
-            return visionHold
-        }
-
-        // Tier 2: 512px Sobel-edge-barrier + shadow-tolerant chroma CIELAB region grower
-        let targetW = 512
-        let targetH = max(280, Int((Double(cg.height) / Double(max(cg.width, 1))) * Double(targetW)))
+        // Preserve exact square pixel aspect ratio (zero vertical oval stretching on portrait photos)
+        let targetW = min(max(cg.width, 160), 480)
+        let targetH = max(160, Int((Double(cg.height) / Double(max(cg.width, 1)) * Double(targetW)).rounded()))
         let bytesPerRow = targetW * 4
         var rgba = [UInt8](repeating: 0, count: targetH * bytesPerRow)
 
@@ -101,160 +98,336 @@ enum AutoWallDetector {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return fallbackManualHold(at: tapPoint, role: role)
+            return fallbackManualHold(at: tapPoint, imageSize: upright.size, role: role)
         }
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
 
-        let pixelCount = targetW * targetH
-        var labs = [HoldColorClusterer.LAB](repeating: .init(l: 50, a: 0, b: 0), count: pixelCount)
-        var sats = [Double](repeating: 0, count: pixelCount)
-        var vals = [Double](repeating: 0, count: pixelCount)
-        var lumas = [Double](repeating: 0, count: pixelCount)
+        let sxFull = min(max(Int((tapPoint.x * Double(targetW)).rounded()), 1), targetW - 2)
+        let syFull = min(max(Int((tapPoint.y * Double(targetH)).rounded()), 1), targetH - 2)
 
-        for y in 0..<targetH {
-            for x in 0..<targetW {
-                let i = y * targetW + x
-                let off = y * bytesPerRow + x * 4
+        // Local square ROI centered on tap (big enough for large jugs/volumes, tight enough to stay local)
+        let roiHalf = min(max(Int(Double(min(targetW, targetH)) * 0.165), 42), 116)
+        let x0 = max(0, sxFull - roiHalf)
+        let x1 = min(targetW - 1, sxFull + roiHalf)
+        let y0 = max(0, syFull - roiHalf)
+        let y1 = min(targetH - 1, syFull + roiHalf)
+        let pw = x1 - x0 + 1
+        let ph = y1 - y0 + 1
+        let pCount = pw * ph
+        let lx0 = sxFull - x0
+        let ly0 = syFull - y0
+        guard pw >= 16, ph >= 16 else {
+            return fallbackManualHold(at: tapPoint, imageSize: upright.size, role: role)
+        }
+
+        // 1. Extract raw CIELAB + HSV inside local ROI
+        var rawL = [Double](repeating: 0, count: pCount)
+        var rawA = [Double](repeating: 0, count: pCount)
+        var rawB = [Double](repeating: 0, count: pCount)
+        var sats = [Double](repeating: 0, count: pCount)
+        var vals = [Double](repeating: 0, count: pCount)
+        var rawR = [Double](repeating: 0, count: pCount)
+        var rawG = [Double](repeating: 0, count: pCount)
+        var rawBl = [Double](repeating: 0, count: pCount)
+
+        for y in 0..<ph {
+            let fy = y0 + y
+            for x in 0..<pw {
+                let fx = x0 + x
+                let i = y * pw + x
+                let off = fy * bytesPerRow + fx * 4
                 let r = Double(rgba[off]) / 255.0
                 let g = Double(rgba[off + 1]) / 255.0
                 let b = Double(rgba[off + 2]) / 255.0
                 let maxC = max(r, g, b), minC = min(r, g, b)
                 let lab = HoldColorClusterer.rgbToLab(r: r, g: g, b: b)
-                labs[i] = lab
+                rawL[i] = lab.l; rawA[i] = lab.a; rawB[i] = lab.b
                 sats[i] = maxC > 0 ? (maxC - minC) / maxC : 0
                 vals[i] = maxC
-                lumas[i] = lab.l
+                rawR[i] = r; rawG[i] = g; rawBl[i] = b
             }
         }
 
-        let edges = computeSobelGradient(lumas: lumas, width: targetW, height: targetH)
+        // 2. Light 3×3 Gaussian smooth on LAB to suppress gritty wall texture while keeping hold rims crisp
+        let smL = blur3x3(rawL, w: pw, h: ph)
+        let smA = blur3x3(rawA, w: pw, h: ph)
+        let smB = blur3x3(rawB, w: pw, h: ph)
 
-        let sx = min(max(Int((tapPoint.x * Double(targetW)).rounded()), 1), targetW - 2)
-        let sy = min(max(Int((tapPoint.y * Double(targetH)).rounded()), 1), targetH - 2)
+        // 3. Multi-channel LAB Sobel gradient (normalized to per-pixel ΔE/px)
+        var edges = [Double](repeating: 0, count: pCount)
+        if pw > 2 && ph > 2 {
+            for y in 1..<(ph - 1) {
+                for x in 1..<(pw - 1) {
+                    let i = y * pw + x
+                    let gL = sobelAt(smL, i: i, w: pw)
+                    let gA = sobelAt(smA, i: i, w: pw)
+                    let gB = sobelAt(smB, i: i, w: pw)
+                    edges[i] = sqrt(gL * gL + 1.8 * (gA * gA + gB * gB))
+                }
+            }
+        }
 
-        // 1. Sample seed CIELAB from a 5×5 neighborhood around the tap (preferring highest-chroma interior pixels)
-        var lSum = 0.0, aSum = 0.0, bSum = 0.0, n = 0.0
+        // 4. Tight 3×3 seed sampling right at the tap (never spills outside tiny foot chips)
+        var lSum = 0.0, aSum = 0.0, bSum = 0.0, satSum = 0.0, n = 0.0
         var rSum = 0.0, gSum = 0.0, blSum = 0.0
         var fbL = 0.0, fbA = 0.0, fbB = 0.0, fbN = 0.0
-        var seedSatSum = 0.0
-        for dy in -2...2 {
-            for dx in -2...2 {
-                let nx = sx + dx, ny = sy + dy
-                guard nx >= 0, nx < targetW, ny >= 0, ny < targetH else { continue }
-                let idx = ny * targetW + nx
-                let lab = labs[idx]
-                fbL += lab.l; fbA += lab.a; fbB += lab.b; fbN += 1
-                if vals[idx] > 0.90 && sats[idx] < 0.12 { continue }
-                lSum += lab.l; aSum += lab.a; bSum += lab.b; n += 1
-                seedSatSum += sats[idx]
-                let off = ny * bytesPerRow + nx * 4
-                rSum += Double(rgba[off]) / 255.0
-                gSum += Double(rgba[off + 1]) / 255.0
-                blSum += Double(rgba[off + 2]) / 255.0
+        for dy in -1...1 {
+            for dx in -1...1 {
+                let nx = lx0 + dx, ny = ly0 + dy
+                guard nx >= 0, nx < pw, ny >= 0, ny < ph else { continue }
+                let idx = ny * pw + nx
+                fbL += smL[idx]; fbA += smA[idx]; fbB += smB[idx]; fbN += 1
+                if vals[idx] > 0.92 && sats[idx] < 0.10 { continue }
+                lSum += smL[idx]; aSum += smA[idx]; bSum += smB[idx]; satSum += sats[idx]; n += 1
+                rSum += rawR[idx]; gSum += rawG[idx]; blSum += rawBl[idx]
             }
         }
         let seedLab: HoldColorClusterer.LAB = n > 0
             ? .init(l: lSum / n, a: aSum / n, b: bSum / n)
             : .init(l: fbL / max(fbN, 1), a: fbA / max(fbN, 1), b: fbB / max(fbN, 1))
-        let seedIsColorful = (n > 0 ? (seedSatSum / n) : 0) >= 0.22
+        let seedC = hypot(seedLab.a, seedLab.b)
+        let seedSat = n > 0 ? (satSum / n) : 0
+        let seedIsColorful = seedC >= 16.0 && seedSat >= 0.20
 
-        // 2. Estimate local surrounding wall color from two concentric rings around the tap
-        var wallLs: [Double] = [], wallAs: [Double] = [], wallBs: [Double] = []
-        for mult in [0.09, 0.14] {
-            let ringR = Double(min(targetW, targetH)) * mult
-            for k in 0..<16 {
-                let theta = Double(k) * (.pi * 2.0 / 16.0)
-                let wx = Int((Double(sx) + cos(theta) * ringR).rounded())
-                let wy = Int((Double(sy) + sin(theta) * ringR).rounded())
-                if wx >= 0, wx < targetW, wy >= 0, wy < targetH {
-                    let lab = labs[wy * targetW + wx]
-                    if HoldColorClusterer.deltaE(lab, seedLab) > 14.0 {
-                        wallLs.append(lab.l); wallAs.append(lab.a); wallBs.append(lab.b)
+        // 5. Min-Heap Geodesic Fast Marching (Dijkstra) from (lx0, ly0)
+        // Floods the entire true hold (including 3D shaded facets) at low cost before hitting the sharp rim barrier.
+        let maxPop = min(Int(Double(pCount) * 0.45), 6500)
+        let maxDistCost = 220.0
+        var dist = [Double](repeating: .infinity, count: pCount)
+        var finalized = [Bool](repeating: false, count: pCount)
+        let startIdx = ly0 * pw + lx0
+        dist[startIdx] = 0
+
+        var heap = MinCostHeap()
+        heap.push(idx: startIdx, cost: 0)
+
+        var popped: [(idx: Int, cost: Double)] = []
+        popped.reserveCapacity(min(maxPop, 1600))
+
+        while let top = heap.pop(), popped.count < maxPop {
+            let cur = top.idx
+            if finalized[cur] { continue }
+            if top.cost > maxDistCost { break }
+            finalized[cur] = true
+            popped.append((cur, top.cost))
+
+            let cy = cur / pw
+            let cx = cur - cy * pw
+            let curLab = HoldColorClusterer.LAB(l: smL[cur], a: smA[cur], b: smB[cur])
+
+            // 4-connected neighbors
+            let neighbors = [
+                cx > 0 ? cur - 1 : -1,
+                cx + 1 < pw ? cur + 1 : -1,
+                cy > 0 ? cur - pw : -1,
+                cy + 1 < ph ? cur + pw : -1
+            ]
+
+            for nIdx in neighbors where nIdx >= 0 && !finalized[nIdx] {
+                let nLab = HoldColorClusterer.LAB(l: smL[nIdx], a: smA[nIdx], b: smB[nIdx])
+                let stepDE = HoldColorClusterer.deltaE(curLab, nLab)
+
+                let excessColor: Double
+                let edgeWeight: Double
+                var barrier = 0.0
+
+                if seedIsColorful {
+                    let nC = hypot(nLab.a, nLab.b)
+                    let chromaDE = chromaWeightedDeltaE(seedLab, nLab)
+                    let stepChroma = chromaWeightedDeltaE(curLab, nLab)
+
+                    // Check hue consistency: lets 3D lit/shaded yellow facets stay united while blocking orange-brown wall!
+                    var cosHue = 1.0
+                    if nC >= 8.0 && seedC > 1e-3 {
+                        cosHue = (seedLab.a * nLab.a + seedLab.b * nLab.b) / (seedC * nC)
+                        if cosHue < 0.88 {
+                            barrier += (0.88 - cosHue) * 110.0
+                        }
+                    }
+
+                    // Chalk on top of hold is bright & low chroma; grey/dark wall is NOT bright
+                    let isChalk = vals[nIdx] > 0.72 && sats[nIdx] < 0.22 && nLab.l >= max(58.0, seedLab.l - 18.0)
+                    if !isChalk && nC < seedC * 0.38 {
+                        barrier += (seedC * 0.38 - nC) * 2.5
+                    }
+
+                    // Strong shadow crease or dark wall below bright hold
+                    let dL = seedLab.l - nLab.l
+                    if dL > 32.0 {
+                        barrier += (dL - 32.0) * 2.1
+                    }
+                    // Adjacent black hold barrier
+                    if nLab.l < 22.0 && seedLab.l > 40.0 {
+                        barrier += 85.0
+                    }
+
+                    // Dead-zone: same-hue 3D facets (chromaDE <= 18, cosHue >= 0.90) flood at near-zero cost!
+                    let sameFacet = !isChalk && chromaDE <= 18.5 && cosHue >= 0.90 && dL <= 30.0 && nC >= seedC * 0.42
+                    excessColor = isChalk ? 0.4 : (sameFacet ? max(0, chromaDE - 14.0) * 0.25 : max(0, chromaDE - 14.0) * 1.1)
+                    // Only apply heavy edge penalty when stepping OUT of the hold's hue/chroma family
+                    edgeWeight = sameFacet ? 0.30 : 1.55
+                    let stepCost = 0.18 + edgeWeight * edges[nIdx] + excessColor + (sameFacet ? stepChroma * 0.20 : stepDE * 0.65) + barrier
+                    let nextDist = top.cost + stepCost
+                    if nextDist < dist[nIdx] {
+                        dist[nIdx] = nextDist
+                        heap.push(idx: nIdx, cost: nextDist)
+                    }
+                    continue
+                } else {
+                    // White / pale chalky / grey / black hold: strict full LAB + lightness separation
+                    let fullDE = HoldColorClusterer.deltaE(seedLab, nLab)
+                    let dL = abs(seedLab.l - nLab.l)
+                    if dL > 22.0 {
+                        barrier += (dL - 22.0) * 2.5
+                    }
+                    let nC = hypot(nLab.a, nLab.b)
+                    if abs(nC - seedC) > 18.0 {
+                        barrier += (abs(nC - seedC) - 18.0) * 2.0
+                    }
+                    excessColor = max(0, fullDE - 9.0) * 1.2
+                    edgeWeight = 1.45
+                }
+
+                let stepCost = 0.22
+                    + edgeWeight * edges[nIdx]
+                    + excessColor
+                    + 0.65 * stepDE
+                    + barrier
+
+                let nextDist = top.cost + stepCost
+                if nextDist < dist[nIdx] {
+                    dist[nIdx] = nextDist
+                    heap.push(idx: nIdx, cost: nextDist)
+                }
+            }
+        }
+
+        // 6. Multi-Scale Optimal Cut Selection (pick the cut that best matches a compact, edge-aligned climbing hold)
+        let candidateCounts = buildCandidateCutCounts(popped: popped)
+        var bestPixels: [(x: Int, y: Int)]? = nil
+        var bestScore = -Double.infinity
+
+        for cutK in candidateCounts {
+            var mask = [Bool](repeating: false, count: pCount)
+            for j in 0..<cutK { mask[popped[j].idx] = true }
+
+            // Close internal chalk/bolt holes (1-pass 3×3 majority fill)
+            mask = morphClose3x3(mask, w: pw, h: ph)
+            // Open thin 1-2px leaks along wall seams for medium/large blobs (keep tiny foot chips intact)
+            if cutK >= 75 {
+                mask = morphOpen3x3(mask, w: pw, h: ph)
+            }
+            // Keep ONLY the connected component containing the user's tap
+            mask[startIdx] = true
+            let comp = connectedComponent(in: mask, start: startIdx, w: pw, h: ph)
+            let area = comp.pixels.count
+            guard area >= 18, area <= Int(Double(pCount) * 0.52) else { continue }
+            // Reject leaks touching the ROI border
+            guard comp.borderHits <= 2 else { continue }
+
+            let bw = comp.maxX - comp.minX + 1
+            let bh = comp.maxY - comp.minY + 1
+            let aspect = Double(max(bw, bh)) / Double(max(min(bw, bh), 1))
+            let fillRatio = Double(area) / Double(max(bw * bh, 1))
+            guard aspect <= 3.5, fillRatio >= 0.36 else { continue }
+
+            // Compute perimeter, circularity, boundary gradient, and local interior-vs-exterior LAB contrast
+            var perimCount = 0
+            var gradSum = 0.0
+            var ringContrastSum = 0.0
+            var ringSamples = 0
+            var interiorDistSum = 0.0
+
+            let compSet = comp.mask
+            for p in comp.pixels {
+                let i = p.y * pw + p.x
+                let pLab = HoldColorClusterer.LAB(l: smL[i], a: smA[i], b: smB[i])
+                interiorDistSum += seedIsColorful ? chromaWeightedDeltaE(seedLab, pLab) : HoldColorClusterer.deltaE(seedLab, pLab)
+
+                let isEdge = (p.x == 0 || p.x == pw - 1 || p.y == 0 || p.y == ph - 1)
+                    || !compSet[i - 1] || !compSet[i + 1] || !compSet[i - pw] || !compSet[i + pw]
+                if isEdge {
+                    perimCount += 1
+                    gradSum += edges[i]
+
+                    // Measure immediate local exterior contrast 3px outside the boundary along outward normal
+                    var outX = 0, outY = 0
+                    if p.x > 0 && !compSet[i - 1] { outX -= 1 }
+                    if p.x + 1 < pw && !compSet[i + 1] { outX += 1 }
+                    if p.y > 0 && !compSet[i - pw] { outY -= 1 }
+                    if p.y + 1 < ph && !compSet[i + pw] { outY += 1 }
+                    let ex = p.x + outX * 3
+                    let ey = p.y + outY * 3
+                    if (outX != 0 || outY != 0), ex >= 0, ex < pw, ey >= 0, ey < ph {
+                        let eIdx = ey * pw + ex
+                        if !compSet[eIdx] {
+                            let eLab = HoldColorClusterer.LAB(l: smL[eIdx], a: smA[eIdx], b: smB[eIdx])
+                            let ringDiff = seedIsColorful
+                                ? max(chromaWeightedDeltaE(pLab, eLab), HoldColorClusterer.deltaE(pLab, eLab) * 0.65)
+                                : HoldColorClusterer.deltaE(pLab, eLab)
+                            ringContrastSum += ringDiff
+                            ringSamples += 1
+                        }
                     }
                 }
             }
-        }
-        let wallLab: HoldColorClusterer.LAB? = wallLs.count >= 5
-            ? .init(l: wallLs.sorted()[wallLs.count / 2],
-                    a: wallAs.sorted()[wallAs.count / 2],
-                    b: wallBs.sorted()[wallBs.count / 2])
-            : nil
 
-        // 3. Shadow-tolerant, Sobel-edge-barrier BFS region growing from the tap point
-        let maxSpanPx = Int(Double(min(targetW, targetH)) * 0.28)
-        let maxPixels = Int(Double(pixelCount) * 0.075)
-        var visited = [Bool](repeating: false, count: pixelCount)
-        let startIdx = sy * targetW + sx
-        visited[startIdx] = true
-        var queue = [startIdx]
-        queue.reserveCapacity(1024)
-        var head = 0
-        var pixels: [(x: Int, y: Int)] = []
-        pixels.reserveCapacity(512)
-        var minX = sx, maxX = sx, minY = sy, maxY = sy
+            guard perimCount >= 8 else { continue }
+            let circularity = (4.0 * .pi * Double(area)) / Double(perimCount * perimCount)
+            // Reject skinny snakes, banana leaks, and irregular tentacles
+            guard circularity >= 0.28 else { continue }
 
-        while head < queue.count && pixels.count < maxPixels {
-            let cur = queue[head]
-            head += 1
-            let cy = cur / targetW
-            let cx = cur - cy * targetW
-            pixels.append((cx, cy))
-            if cx < minX { minX = cx }
-            if cx > maxX { maxX = cx }
-            if cy < minY { minY = cy }
-            if cy > maxY { maxY = cy }
+            let meanGrad = gradSum / Double(perimCount)
+            let meanRingContrast = ringSamples > 0 ? (ringContrastSum / Double(ringSamples)) : 0
+            let meanInteriorDist = interiorDistSum / Double(area)
 
-            let curLab = labs[cur]
-            for nIdx in [cur - 1, cur + 1, cur - targetW, cur + targetW] {
-                guard nIdx >= 0, nIdx < pixelCount, !visited[nIdx] else { continue }
-                let ny = nIdx / targetW
-                let nx = nIdx - ny * targetW
-                guard abs(nx - cx) + abs(ny - cy) == 1 else { continue }
-                guard abs(nx - sx) <= maxSpanPx, abs(ny - sy) <= maxSpanPx else { continue }
+            // Require real contrast against the local surrounding wall (rejects uniform wall taps)
+            guard meanGrad >= 3.2 || meanRingContrast >= 10.5 else { continue }
 
-                let nLab = labs[nIdx]
-                // Hue/chroma-aware distance lets 3D pyramid facets & shadowed bowls stay unified
-                let dSeedChroma = chromaWeightedDeltaE(seedLab, nLab)
-                let dSeedFull = HoldColorClusterer.deltaE(seedLab, nLab)
-                let dStep = seedIsColorful ? chromaWeightedDeltaE(curLab, nLab) : HoldColorClusterer.deltaE(curLab, nLab)
-
-                if let wallLab {
-                    let dWall = seedIsColorful ? chromaWeightedDeltaE(wallLab, nLab) : HoldColorClusterer.deltaE(wallLab, nLab)
-                    let dSeedCmp = seedIsColorful ? dSeedChroma : dSeedFull
-                    if dWall < dSeedCmp * 0.76 && dWall < 15.0 { continue }
-                }
-
-                // Stop cleanly at strong 3D perimeter edge if moving away from seed color
-                let strongEdge = edges[nIdx] > 42.0 && dSeedChroma > 18.0
-                if strongEdge { continue }
-
-                let isChalkInside = vals[nIdx] > 0.72 && sats[nIdx] < 0.24 && dStep <= 24.0 && edges[nIdx] < 36.0
-                let matchesHold: Bool = seedIsColorful
-                    ? (dSeedChroma <= 26.0 && abs(seedLab.l - nLab.l) <= 46.0 && dStep <= 22.0)
-                    : (dSeedFull <= 24.0 && dStep <= 17.0)
-
-                if isChalkInside || matchesHold {
-                    visited[nIdx] = true
-                    queue.append(nIdx)
-                }
+            // Reward exterior wall contrast strongly so 2-tone 3D volumes wrap ALL facets instead of splitting at an internal ridge
+            let compactFactor = 0.68 + 0.32 * min(circularity / 0.72, 1.0)
+            let interiorExcess = max(0, meanInteriorDist - (seedIsColorful ? 15.0 : 10.0))
+            let score = (meanGrad * 1.20 + meanRingContrast * 1.35) * compactFactor - interiorExcess * 0.90
+            if score > bestScore {
+                bestScore = score
+                bestPixels = comp.pixels
             }
         }
 
-        let bw = maxX - minX + 1
-        let bh = maxY - minY + 1
-        let wNorm = Double(bw) / Double(targetW)
-        let hNorm = Double(bh) / Double(targetH)
-
-        guard pixels.count >= 12, pixels.count < maxPixels, wNorm <= 0.34, hNorm <= 0.34 else {
-            return fallbackManualHold(at: tapPoint, role: role)
+        guard let winner = bestPixels, winner.count >= 18 else {
+            return fallbackManualHold(at: tapPoint, imageSize: CGSize(width: targetW, height: targetH), role: role)
         }
 
+        // 7. Convert patch pixels back to full-image pixel space, trace & smooth Crux-style contour
+        let fullPixels = winner.map { (x: $0.x + x0, y: $0.y + y0) }
         var sumX = 0.0, sumY = 0.0
-        for p in pixels { sumX += Double(p.x); sumY += Double(p.y) }
-        let cxPx = sumX / Double(pixels.count)
-        let cyPx = sumY / Double(pixels.count)
-        let rawContour = extractHoldContour(pixels: pixels, cxPx: cxPx, cyPx: cyPx, width: targetW, height: targetH)
-        let paddedContour = expandContour(rawContour, center: NormPoint(x: cxPx / Double(targetW), y: cyPx / Double(targetH)), marginNorm: 0.004)
+        var minFX = Int.max, maxFX = Int.min, minFY = Int.max, maxFY = Int.min
+        for p in fullPixels {
+            sumX += Double(p.x); sumY += Double(p.y)
+            if p.x < minFX { minFX = p.x }
+            if p.x > maxFX { maxFX = p.x }
+            if p.y < minFY { minFY = p.y }
+            if p.y > maxFY { maxFY = p.y }
+        }
+        let cxPx = sumX / Double(fullPixels.count)
+        let cyPx = sumY / Double(fullPixels.count)
+        let wNorm = Double(maxFX - minFX + 1) / Double(targetW)
+        let hNorm = Double(maxFY - minFY + 1) / Double(targetH)
+
+        guard wNorm <= 0.34, hNorm <= 0.34 else {
+            return fallbackManualHold(at: tapPoint, imageSize: CGSize(width: targetW, height: targetH), role: role)
+        }
+
+        let rawContour = extractHoldContour(pixels: fullPixels, cxPx: cxPx, cyPx: cyPx, width: targetW, height: targetH)
+        let smoothContour = chaikinSmoothClosed(rawContour, iterations: 1)
+        // Uniform pixel-space outward margin (2.2 px in all directions — never stretched on portrait photos!)
+        let paddedContour = expandContourUniformPixels(
+            smoothContour,
+            centerPx: CGPoint(x: cxPx, y: cyPx),
+            marginPx: 2.2,
+            width: Double(targetW),
+            height: Double(targetH)
+        )
 
         let rAvg = n > 0 ? rSum / n : 0.85
         let gAvg = n > 0 ? gSum / n : 1.0
@@ -269,8 +442,8 @@ enum AutoWallDetector {
             id: "wand-\(UUID().uuidString.prefix(8))",
             x: cxPx / Double(targetW),
             y: cyPx / Double(targetH),
-            w: max(wNorm, 0.022),
-            h: max(hNorm, 0.022),
+            w: max(wNorm, 0.018),
+            h: max(hNorm, 0.018),
             colorName: "Route",
             colorHex: hex,
             holdType: holdType,
@@ -283,155 +456,289 @@ enum AutoWallDetector {
         )
     }
 
-    /// Uses Apple's built-in iOS 17+ Neural Engine `VNGenerateForegroundInstanceMaskRequest` on a tight
-    /// multi-scale crop around the user's tap to isolate 3D climbing holds & volumes cleanly.
-    private static func segmentWithAppleVisionMask(
-        cgImage: CGImage,
-        at tapPoint: NormPoint,
-        role: HoldRole
+    /// Creates a clean, Crux-style smoothed vector hold from a user's finger-drawn freehand lasso loop.
+    static func createFreehandHold(
+        points: [NormPoint],
+        role: HoldRole = .hand
     ) -> ScannedHold? {
-        let imgW = Double(cgImage.width)
-        let imgH = Double(cgImage.height)
-        guard imgW >= 120, imgH >= 120 else { return nil }
+        guard points.count >= 4 else { return nil }
+        let simplified = douglasPeuckerNorm(points, epsilon: 0.0045)
+        let base = simplified.count >= 3 ? simplified : points
+        let smooth = chaikinSmoothClosed(base, iterations: 1)
+        guard smooth.count >= 3 else { return nil }
 
-        // Try tight crop first (foot chips / crimps), then wider crop (jugs / volumes)
-        for cropFrac in [0.18, 0.32] {
-            let side = max(96.0, min(imgW, imgH) * cropFrac)
-            let tapPxX = tapPoint.x * imgW
-            let tapPxY = tapPoint.y * imgH
-            let cropRect = CGRect(
-                x: max(0, min(imgW - side, tapPxX - side / 2)),
-                y: max(0, min(imgH - side, tapPxY - side / 2)),
-                width: min(side, imgW),
-                height: min(side, imgH)
-            ).integral
-            guard cropRect.width >= 64, cropRect.height >= 64,
-                  let patch = cgImage.cropping(to: cropRect) else { continue }
+        var minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0
+        var sumX = 0.0, sumY = 0.0
+        for p in smooth {
+            minX = min(minX, p.x); maxX = max(maxX, p.x)
+            minY = min(minY, p.y); maxY = max(maxY, p.y)
+            sumX += p.x; sumY += p.y
+        }
+        let cx = sumX / Double(smooth.count)
+        let cy = sumY / Double(smooth.count)
+        let w = max(maxX - minX, 0.016)
+        let h = max(maxY - minY, 0.016)
+        let sizeNorm = (w + h) / 2.0
+        let holdType: String = sizeNorm > 0.11 ? "Volume" : (sizeNorm > 0.062 ? "Jug" : (sizeNorm > 0.032 ? "Crimp" : "Foot Chip"))
 
-            let request = VNGenerateForegroundInstanceMaskRequest()
-            let handler = VNImageRequestHandler(cgImage: patch, orientation: .up, options: [:])
-            guard (try? handler.perform([request])) != nil,
-                  let obs = request.results?.first,
-                  !obs.allInstances.isEmpty,
-                  let maskBuffer = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) else {
-                continue
+        return ScannedHold(
+            id: "draw-\(UUID().uuidString.prefix(8))",
+            x: cx, y: cy, w: w, h: h,
+            colorName: "Route", colorHex: 0xFFFFFF,
+            holdType: holdType, confidence: 1.0,
+            isStartCandidate: role == .start,
+            isManual: true, inActiveRoute: true,
+            contour: smooth, role: role
+        )
+    }
+
+    /// Creates a pixel-circular vector hold (great for tiny footholds & jib chips) with zero aspect distortion.
+    static func createCircleHold(
+        center: NormPoint,
+        radiusX: Double,
+        radiusY: Double,
+        role: HoldRole = .hand
+    ) -> ScannedHold {
+        let rx = min(max(radiusX, 0.012), 0.25)
+        let ry = min(max(radiusY, 0.012), 0.25)
+        let contour = ScannedHold.circleContour(center: center, radiusX: rx, radiusY: ry, segments: 24)
+        let sizeNorm = rx + ry
+        let holdType: String = sizeNorm > 0.11 ? "Volume" : (sizeNorm > 0.062 ? "Jug" : (sizeNorm > 0.032 ? "Crimp" : "Foot Chip"))
+        return ScannedHold(
+            id: "circle-\(UUID().uuidString.prefix(8))",
+            x: center.x, y: center.y, w: rx * 2, h: ry * 2,
+            colorName: "Route", colorHex: 0xFFFFFF,
+            holdType: holdType, confidence: 1.0,
+            isStartCandidate: role == .start,
+            isManual: true, inActiveRoute: true,
+            contour: contour, role: role
+        )
+    }
+
+    // MARK: - Single-Hold Segmentation Helpers
+
+    private struct MinCostHeap {
+        private var nodes: [(idx: Int, cost: Double)] = []
+        mutating func push(idx: Int, cost: Double) {
+            nodes.append((idx, cost))
+            var i = nodes.count - 1
+            while i > 0 {
+                let p = (i - 1) >> 1
+                if nodes[p].cost <= nodes[i].cost { break }
+                nodes.swapAt(p, i)
+                i = p
             }
-
-            CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
-            defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
-            let mw = CVPixelBufferGetWidth(maskBuffer)
-            let mh = CVPixelBufferGetHeight(maskBuffer)
-            let rowBytes = CVPixelBufferGetBytesPerRow(maskBuffer)
-            guard let base = CVPixelBufferGetBaseAddress(maskBuffer), mw > 8, mh > 8 else { continue }
-
-            let pixFmt = CVPixelBufferGetPixelFormatType(maskBuffer)
-            let relTapX = (tapPxX - Double(cropRect.minX)) / Double(cropRect.width)
-            let relTapY = (tapPxY - Double(cropRect.minY)) / Double(cropRect.height)
-            let tx = min(max(Int((relTapX * Double(mw)).rounded()), 0), mw - 1)
-            let ty = min(max(Int((relTapY * Double(mh)).rounded()), 0), mh - 1)
-
-            func isForeground(_ x: Int, _ y: Int) -> Bool {
-                if pixFmt == kCVPixelFormatType_OneComponent32Float {
-                    let row = base.advanced(by: y * rowBytes).assumingMemoryBound(to: Float32.self)
-                    return row[x] >= 0.5
-                } else {
-                    let row = base.advanced(by: y * rowBytes).assumingMemoryBound(to: UInt8.self)
-                    return row[x] >= 128
+        }
+        mutating func pop() -> (idx: Int, cost: Double)? {
+            guard !nodes.isEmpty else { return nil }
+            let top = nodes[0]
+            let last = nodes.removeLast()
+            if !nodes.isEmpty {
+                nodes[0] = last
+                var i = 0
+                let n = nodes.count
+                while true {
+                    let l = (i << 1) + 1
+                    let r = l + 1
+                    var smallest = i
+                    if l < n && nodes[l].cost < nodes[smallest].cost { smallest = l }
+                    if r < n && nodes[r].cost < nodes[smallest].cost { smallest = r }
+                    if smallest == i { break }
+                    nodes.swapAt(i, smallest)
+                    i = smallest
                 }
             }
+            return top
+        }
+    }
 
-            // Find seed near tap point (within ±4px)
-            var seed: (x: Int, y: Int)? = nil
-            outer: for r in 0...4 {
-                for dy in -r...r {
-                    for dx in -r...r {
-                        let nx = tx + dx, ny = ty + dy
-                        if nx >= 0, nx < mw, ny >= 0, ny < mh, isForeground(nx, ny) {
-                            seed = (nx, ny)
-                            break outer
-                        }
-                    }
+    private static func blur3x3(_ src: [Double], w: Int, h: Int) -> [Double] {
+        guard w >= 3, h >= 3 else { return src }
+        var tmp = src
+        for y in 0..<h {
+            let row = y * w
+            for x in 1..<(w - 1) {
+                tmp[row + x] = (src[row + x - 1] + 2.0 * src[row + x] + src[row + x + 1]) * 0.25
+            }
+        }
+        var out = tmp
+        for y in 1..<(h - 1) {
+            for x in 0..<w {
+                let i = y * w + x
+                out[i] = (tmp[i - w] + 2.0 * tmp[i] + tmp[i + w]) * 0.25
+            }
+        }
+        return out
+    }
+
+    private static func sobelAt(_ ch: [Double], i: Int, w: Int) -> Double {
+        let tl = ch[i - w - 1], tc = ch[i - w], tr = ch[i - w + 1]
+        let ml = ch[i - 1],                     mr = ch[i + 1]
+        let bl = ch[i + w - 1], bc = ch[i + w], br = ch[i + w + 1]
+        let gx = (-tl + tr - 2.0 * ml + 2.0 * mr - bl + br) * 0.25
+        let gy = (-tl - 2.0 * tc - tr + bl + 2.0 * bc + br) * 0.25
+        return hypot(gx, gy)
+    }
+
+    private static func buildCandidateCutCounts(popped: [(idx: Int, cost: Double)]) -> [Int] {
+        let total = popped.count
+        guard total >= 24 else { return total >= 18 ? [total] : [] }
+        var cuts = Set<Int>()
+        // Geometric sweep from tiny foot chips (~24px) up to large volumes
+        var k = 24.0
+        while Int(k) < total {
+            cuts.insert(Int(k))
+            k = max(k + 18.0, k * 1.38)
+        }
+        cuts.insert(total)
+        // Also add top cost-cliff indices (where Dijkstra crosses the hold's physical rim!)
+        var jumps: [(idx: Int, delta: Double)] = []
+        let stride = max(3, total / 120)
+        var i = max(20, stride)
+        while i < total {
+            let d = popped[i].cost - popped[i - stride].cost
+            jumps.append((i, d))
+            i += stride
+        }
+        for j in jumps.sorted(by: { $0.delta > $1.delta }).prefix(4) {
+            cuts.insert(j.idx)
+        }
+        return cuts.sorted()
+    }
+
+    private static func morphClose3x3(_ mask: [Bool], w: Int, h: Int) -> [Bool] {
+        var dil = mask
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) {
+                let i = y * w + x
+                if mask[i] || mask[i - 1] || mask[i + 1] || mask[i - w] || mask[i + w] {
+                    dil[i] = true
                 }
             }
-            guard let start = seed else { continue }
-
-            // Extract connected component at tap point
-            var visited = [Bool](repeating: false, count: mw * mh)
-            var queue = [start.y * mw + start.x]
-            visited[start.y * mw + start.x] = true
-            var head = 0
-            var pixels: [(x: Int, y: Int)] = []
-            var borderHits = 0
-            var minX = start.x, maxX = start.x, minY = start.y, maxY = start.y
-
-            while head < queue.count {
-                let cur = queue[head]
-                head += 1
-                let cy = cur / mw
-                let cx = cur - cy * mw
-                pixels.append((cx, cy))
-                if cx == 0 || cx == mw - 1 || cy == 0 || cy == mh - 1 { borderHits += 1 }
-                if cx < minX { minX = cx }
-                if cx > maxX { maxX = cx }
-                if cy < minY { minY = cy }
-                if cy > maxY { maxY = cy }
-
-                for nIdx in [cur - 1, cur + 1, cur - mw, cur + mw] {
-                    guard nIdx >= 0, nIdx < mw * mh, !visited[nIdx] else { continue }
-                    let ny = nIdx / mw
-                    let nx = nIdx - ny * mw
-                    if abs(nx - cx) + abs(ny - cy) == 1 && isForeground(nx, ny) {
-                        visited[nIdx] = true
-                        queue.append(nIdx)
-                    }
+        }
+        var ero = [Bool](repeating: false, count: w * h)
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) {
+                let i = y * w + x
+                if dil[i] && dil[i - 1] && dil[i + 1] && dil[i - w] && dil[i + w] {
+                    ero[i] = true
                 }
             }
+        }
+        return ero
+    }
 
-            let areaRatio = Double(pixels.count) / Double(mw * mh)
-            let borderRatio = Double(borderHits) / Double(max(2 * (mw + mh), 1))
-            // Must be a clean, bounded hold inside the crop (not background wall bleeding to edges)
-            guard areaRatio >= 0.015, areaRatio <= 0.58, borderRatio < 0.18 else { continue }
-
-            var sx = 0.0, sy = 0.0
-            for p in pixels { sx += Double(p.x); sy += Double(p.y) }
-            let cxMask = sx / Double(pixels.count)
-            let cyMask = sy / Double(pixels.count)
-            let localContour = extractHoldContour(pixels: pixels, cxPx: cxMask, cyPx: cyMask, width: mw, height: mh)
-            guard localContour.count >= 4 else { continue }
-
-            // Map patch-normalized coordinates back to full-wall normalized [0, 1]
-            let fullContour = localContour.map { pt in
-                NormPoint(
-                    x: min(max((Double(cropRect.minX) + pt.x * Double(cropRect.width)) / imgW, 0), 1),
-                    y: min(max((Double(cropRect.minY) + pt.y * Double(cropRect.height)) / imgH, 0), 1)
-                )
+    private static func morphOpen3x3(_ mask: [Bool], w: Int, h: Int) -> [Bool] {
+        var ero = [Bool](repeating: false, count: w * h)
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) {
+                let i = y * w + x
+                if mask[i] && mask[i - 1] && mask[i + 1] && mask[i - w] && mask[i + w] {
+                    ero[i] = true
+                }
             }
-            let cxFull = (Double(cropRect.minX) + (cxMask / Double(mw)) * Double(cropRect.width)) / imgW
-            let cyFull = (Double(cropRect.minY) + (cyMask / Double(mh)) * Double(cropRect.height)) / imgH
-            let wFull = (Double(maxX - minX + 1) / Double(mw)) * Double(cropRect.width) / imgW
-            let hFull = (Double(maxY - minY + 1) / Double(mh)) * Double(cropRect.height) / imgH
-            let padded = expandContour(fullContour, center: NormPoint(x: cxFull, y: cyFull), marginNorm: 0.004)
-            let sizeNorm = (wFull + hFull) / 2.0
-            let holdType: String = sizeNorm > 0.11 ? "Volume" : (sizeNorm > 0.062 ? "Jug" : (sizeNorm > 0.032 ? "Crimp" : "Foot Chip"))
+        }
+        var dil = ero
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) {
+                let i = y * w + x
+                if ero[i] || ero[i - 1] || ero[i + 1] || ero[i - w] || ero[i + w] {
+                    dil[i] = true
+                }
+            }
+        }
+        return dil
+    }
 
-            return ScannedHold(
-                id: "vision-\(UUID().uuidString.prefix(8))",
-                x: cxFull,
-                y: cyFull,
-                w: max(wFull, 0.022),
-                h: max(hFull, 0.022),
-                colorName: "Route",
-                colorHex: 0xFFFFFF,
-                holdType: holdType,
-                confidence: 0.99,
-                isStartCandidate: role == .start,
-                isManual: true,
-                inActiveRoute: true,
-                contour: padded,
-                role: role
+    private static func connectedComponent(
+        in mask: [Bool],
+        start: Int,
+        w: Int,
+        h: Int
+    ) -> (pixels: [(x: Int, y: Int)], mask: [Bool], minX: Int, maxX: Int, minY: Int, maxY: Int, borderHits: Int) {
+        var compMask = [Bool](repeating: false, count: w * h)
+        guard start >= 0, start < w * h, mask[start] else {
+            return ([], compMask, 0, 0, 0, 0, 0)
+        }
+        var queue = [start]
+        compMask[start] = true
+        var head = 0
+        var pixels: [(x: Int, y: Int)] = []
+        pixels.reserveCapacity(256)
+        var minX = start % w, maxX = minX, minY = start / w, maxY = minY
+        var borderHits = 0
+
+        while head < queue.count {
+            let cur = queue[head]
+            head += 1
+            let cy = cur / w
+            let cx = cur - cy * w
+            pixels.append((cx, cy))
+            if cx == 0 || cx == w - 1 || cy == 0 || cy == h - 1 { borderHits += 1 }
+            if cx < minX { minX = cx }
+            if cx > maxX { maxX = cx }
+            if cy < minY { minY = cy }
+            if cy > maxY { maxY = cy }
+
+            if cx > 0 && mask[cur - 1] && !compMask[cur - 1] { compMask[cur - 1] = true; queue.append(cur - 1) }
+            if cx + 1 < w && mask[cur + 1] && !compMask[cur + 1] { compMask[cur + 1] = true; queue.append(cur + 1) }
+            if cy > 0 && mask[cur - w] && !compMask[cur - w] { compMask[cur - w] = true; queue.append(cur - w) }
+            if cy + 1 < h && mask[cur + w] && !compMask[cur + w] { compMask[cur + w] = true; queue.append(cur + w) }
+        }
+        return (pixels, compMask, minX, maxX, minY, maxY, borderHits)
+    }
+
+    /// Chaikin corner-cutting smoothing for closed polygons (produces clean, rounded Crux-style hold silhouettes).
+    static func chaikinSmoothClosed(_ pts: [NormPoint], iterations: Int = 1) -> [NormPoint] {
+        guard pts.count >= 4, iterations > 0 else { return pts }
+        var cur = pts
+        for _ in 0..<iterations {
+            var next: [NormPoint] = []
+            next.reserveCapacity(cur.count * 2)
+            let n = cur.count
+            for i in 0..<n {
+                let p = cur[i]
+                let q = cur[(i + 1) % n]
+                next.append(NormPoint(x: p.x * 0.75 + q.x * 0.25, y: p.y * 0.75 + q.y * 0.25))
+                next.append(NormPoint(x: p.x * 0.25 + q.x * 0.75, y: p.y * 0.25 + q.y * 0.75))
+            }
+            // Only re-simplify if vertex count grows above 26 so small-hold rounded corners stay silky smooth
+            if next.count > 26 {
+                let reduced = douglasPeuckerNorm(next, epsilon: 0.0015)
+                cur = reduced.count >= 6 ? reduced : next
+            } else {
+                cur = next
+            }
+        }
+        return cur
+    }
+
+    private static func douglasPeuckerNorm(_ pts: [NormPoint], epsilon: Double) -> [NormPoint] {
+        let cgPts = pts.map { CGPoint(x: $0.x, y: $0.y) }
+        return douglasPeuckerClosed(cgPts, epsilon: epsilon).map { NormPoint(x: $0.x, y: $0.y) }
+    }
+
+    /// Expands a normalized contour outward by a uniform pixel distance `marginPx` (zero aspect distortion).
+    static func expandContourUniformPixels(
+        _ contour: [NormPoint],
+        centerPx: CGPoint,
+        marginPx: Double,
+        width: Double,
+        height: Double
+    ) -> [NormPoint] {
+        guard contour.count >= 3, marginPx > 0, width > 0, height > 0 else { return contour }
+        return contour.map { pt in
+            let px = pt.x * width
+            let py = pt.y * height
+            let dx = px - Double(centerPx.x)
+            let dy = py - Double(centerPx.y)
+            let dist = hypot(dx, dy)
+            guard dist > 1e-4 else { return pt }
+            return NormPoint(
+                x: min(max((px + (dx / dist) * marginPx) / width, 0), 1),
+                y: min(max((py + (dy / dist) * marginPx) / height, 0), 1)
             )
         }
-        return nil
     }
 
     /// CIEDE-inspired Hue/Chroma-weighted LAB distance:
@@ -483,19 +790,12 @@ enum AutoWallDetector {
         }
     }
 
-    private static func fallbackManualHold(at pt: NormPoint, role: HoldRole) -> ScannedHold {
-        ScannedHold(
-            id: "hold-\(UUID().uuidString.prefix(8))",
-            x: pt.x, y: pt.y, w: 0.055, h: 0.055,
-            colorName: "Route", colorHex: 0xD9FF52,
-            holdType: role == .foot ? "Foot Chip" : "Crimp",
-            confidence: 1.0,
-            isStartCandidate: role == .start,
-            isManual: true,
-            inActiveRoute: true,
-            contour: nil,
-            role: role
-        )
+    private static func fallbackManualHold(at pt: NormPoint, imageSize: CGSize = CGSize(width: 3, height: 4), role: HoldRole) -> ScannedHold {
+        let w = max(Double(imageSize.width), 1)
+        let h = max(Double(imageSize.height), 1)
+        let minSide = min(w, h)
+        let radiusPx = minSide * (role == .foot ? 0.022 : 0.028)
+        return createCircleHold(center: pt, radiusX: radiusPx / w, radiusY: radiusPx / h, role: role)
     }
 
     /// Extracts an upright preview frame from a climbing video and auto-detects wall holds on it.
@@ -1097,22 +1397,9 @@ enum AutoWallDetector {
             }
         }
 
-        // 2b. Seal 1-pixel chalk holes inside holds (majority 3×3 fill on holes only)
-        var sealed = mask
-        for y in 1..<(targetH - 1) {
-            for x in 1..<(targetW - 1) {
-                let i = y * targetW + x
-                if !mask[i] {
-                    var onCount = 0
-                    if mask[i - 1] { onCount += 1 }
-                    if mask[i + 1] { onCount += 1 }
-                    if mask[i - targetW] { onCount += 1 }
-                    if mask[i + targetW] { onCount += 1 }
-                    if onCount >= 3 { sealed[i] = true }
-                }
-            }
-        }
-        mask = sealed
+        // 2b. Morphological cleanup: close internal bolt/chalk holes + open stray 1-2px wall-texture spikes
+        mask = morphClose3x3(mask, w: targetW, h: targetH)
+        mask = morphOpen3x3(mask, w: targetW, h: targetH)
 
         // 3. Color-coherent 4-connected region growing (separates touching holds of different colors!)
         var visited = [Bool](repeating: false, count: pixelCount)
@@ -1128,9 +1415,9 @@ enum AutoWallDetector {
         }
         var blobs: [RawBlob] = []
 
-        // Lower minArea so small foot chips & crimps are captured alongside big jugs/volumes
+        // Lower minArea so small foot chips & crimps are captured; cap maxArea at 4.5% so painted wall faces/panels are excluded
         let minArea = max(18, pixelCount / 5500)
-        let maxArea = pixelCount / 10
+        let maxArea = Int(Double(pixelCount) * 0.045)
 
         for y in 1..<(targetH - 1) {
             for x in 1..<(targetW - 1) {
@@ -1145,6 +1432,7 @@ enum AutoWallDetector {
                 let seedLab = labs[start]
                 var minX = x, maxX = x, minY = y, maxY = y
                 var area = 0
+                var borderTouch = 0
                 var dESum = 0.0
                 var satSum = 0.0
                 var blobPixels: [(x: Int, y: Int)] = []
@@ -1157,6 +1445,7 @@ enum AutoWallDetector {
                     let cx = cur - cy * targetW
 
                     area += 1
+                    if cx <= 1 || cx >= targetW - 2 || cy <= 1 || cy >= targetH - 2 { borderTouch += 1 }
                     dESum += deltaWall[cur]
                     satSum += sats[cur]
                     blobPixels.append((cx, cy))
@@ -1186,13 +1475,13 @@ enum AutoWallDetector {
                     }
                 }
 
-                guard area >= minArea, area <= maxArea else { continue }
+                guard area >= minArea, area <= maxArea, borderTouch <= 10 else { continue }
                 let bw = maxX - minX + 1
                 let bh = maxY - minY + 1
                 let aspect = Double(max(bw, bh)) / Double(max(min(bw, bh), 1))
                 let fillRatio = Double(area) / Double(max(bw * bh, 1))
-                // Reject thin wall panel seams and sparse texture speckles
-                guard aspect <= 4.8, fillRatio >= 0.20 else { continue }
+                // Reject thin wall panel seams, painted wall faces, and sparse texture speckles
+                guard aspect <= 4.2, fillRatio >= 0.28 else { continue }
 
                 blobs.append(RawBlob(
                     minX: minX, maxX: maxX, minY: minY, maxY: maxY,
@@ -1212,7 +1501,7 @@ enum AutoWallDetector {
             guard holds.count < 120 else { break }
             let wNorm = Double(blob.maxX - blob.minX + 1) / Double(targetW)
             let hNorm = Double(blob.maxY - blob.minY + 1) / Double(targetH)
-            guard wNorm >= 0.012, hNorm >= 0.012, wNorm <= 0.30, hNorm <= 0.30 else { continue }
+            guard wNorm >= 0.012, hNorm >= 0.012, wNorm <= 0.25, hNorm <= 0.25 else { continue }
 
             // Use pixel centroid so odd-shaped holds (L-shaped jugs, pinches, volumes) stay centered on mass
             var sumX = 0.0, sumY = 0.0
@@ -1237,7 +1526,14 @@ enum AutoWallDetector {
                 width: targetW,
                 height: targetH
             )
-            let contour = expandContour(rawContour, center: NormPoint(x: cx, y: cy), marginNorm: 0.0035)
+            let smooth = chaikinSmoothClosed(rawContour, iterations: 1)
+            let contour = expandContourUniformPixels(
+                smooth,
+                centerPx: CGPoint(x: cxPx, y: cyPx),
+                marginPx: 2.0,
+                width: Double(targetW),
+                height: Double(targetH)
+            )
 
             let sizeNorm = (wNorm + hNorm) / 2.0
             let holdType: String = sizeNorm > 0.11 ? "Volume" : (sizeNorm > 0.062 ? "Jug" : (sizeNorm > 0.036 ? "Crimp" : "Foot Chip"))
@@ -1261,6 +1557,65 @@ enum AutoWallDetector {
         }
 
         return holds
+    }
+
+    /// Scans the ENTIRE wall photo once to produce clean, volume/wall-panel-filtered candidate holds,
+    /// each pre-enriched with its eroded-interior, chalk-resistant median CIELAB `HoldColorSignature`.
+    /// Priority: Bundled Core ML YOLO-Seg -> Configured `/api/scan-wall` -> Enhanced offline candidate detector.
+    static func detectWholeWallCandidates(
+        in image: UIImage,
+        remoteEndpoint: String? = UserDefaults.standard.string(forKey: "scanWallEndpoint")
+    ) async -> [WallHoldCandidate] {
+        let upright = image.normalizedUpImage()
+        var rawHolds: [ScannedHold] = []
+
+        if let mlHolds = OnDeviceHoldDetector.detectHolds(in: upright), !mlHolds.isEmpty {
+            rawHolds = mlHolds
+        } else if let url = resolvedEndpointURL(base: remoteEndpoint, path: "/api/scan-wall"),
+                  let apiHolds = await detectViaAPI(image: upright, url: url),
+                  !apiHolds.isEmpty {
+            rawHolds = apiHolds
+        } else {
+            rawHolds = await Task.detached(priority: .userInitiated) {
+                detectHoldBlobsLocally(in: upright)
+            }.value
+        }
+
+        // Filter out oversized wall panels/volumes before computing color signatures
+        let filtered = rawHolds.filter { h in
+            h.w <= 0.26 && h.h <= 0.26 && (h.w * h.h) <= 0.045
+        }
+        return await Task.detached(priority: .userInitiated) {
+            buildCandidatesWithSignatures(holds: filtered, in: upright)
+        }.value
+    }
+
+    /// Computes eroded-interior median CIELAB signatures for a batch of holds in one fast RGBA pass.
+    static func buildCandidatesWithSignatures(
+        holds: [ScannedHold],
+        in image: UIImage
+    ) -> [WallHoldCandidate] {
+        let upright = image.normalizedUpImage()
+        guard !holds.isEmpty, let cg = upright.cgImage else { return [] }
+        let targetW = min(max(cg.width, 160), 512)
+        let targetH = max(160, Int((Double(cg.height) / Double(max(cg.width, 1)) * Double(targetW)).rounded()))
+        let bytesPerRow = targetW * 4
+        var rgba = [UInt8](repeating: 0, count: targetH * bytesPerRow)
+        guard let ctx = CGContext(
+            data: &rgba, width: targetW, height: targetH,
+            bitsPerComponent: 8, bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return [] }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+
+        return holds.map { h in
+            let interior = HoldColorMatcher.sampleErodedInteriorPixels(
+                for: h, rgba: rgba, width: targetW, height: targetH, bytesPerRow: bytesPerRow
+            )
+            let sig = HoldColorMatcher.extractSignature(from: interior)
+            return WallHoldCandidate(id: h.id, hold: h, signature: sig)
+        }
     }
 
     /// Converts a raw hold pixel mask into a clean, lightweight vector polygon using:

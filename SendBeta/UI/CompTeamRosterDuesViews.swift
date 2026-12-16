@@ -15,6 +15,7 @@ struct CompTeamRosterSection: View {
     @State private var groupFilter: String? = nil
     @State private var selectedAthlete: TeamAthlete?
     @State private var teamEmergencyPDFURL: URL?
+    @State private var showAddCompKid = false
 
     private var groups: [String] { Array(Set(roster.map(\.ageGroup))).sorted() }
 
@@ -31,31 +32,45 @@ struct CompTeamRosterSection: View {
                     Text("Every athlete on one page").font(.headline).foregroundStyle(Color.ink)
                 }
                 Spacer()
-                if role == .coach && !roster.isEmpty {
-                    if let url = teamEmergencyPDFURL {
-                        ShareLink(item: url) {
-                            Label("Print / Share PDF", systemImage: "printer.fill")
+                if role == .coach {
+                    HStack(spacing: 6) {
+                        Button { showAddCompKid = true } label: {
+                            Label("Add Kid", systemImage: "person.badge.plus")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(Color.ink)
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
                                 .background(Color.lime, in: Capsule())
                         }
-                    } else {
-                        Button {
-                            teamEmergencyPDFURL = EmergencyTripSheetExporter.generatePDF(gymName: gym.name, athletes: roster)
-                            if teamEmergencyPDFURL != nil {
-                                Toast.show("Team Emergency Trip Sheet PDF ready")
-                            }
-                        } label: {
-                            Label("Emergency Sheet", systemImage: "cross.case.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(Color.danger, in: Capsule())
-                        }
                         .buttonStyle(.plain)
+
+                        if !roster.isEmpty {
+                            if let url = teamEmergencyPDFURL {
+                                ShareLink(item: url) {
+                                    Image(systemName: "printer.fill")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(Color.ink)
+                                        .frame(width: 30, height: 30)
+                                        .background(Color.lime, in: Circle())
+                                }
+                                .accessibilityLabel("Print Emergency Sheet PDF")
+                            } else {
+                                Button {
+                                    teamEmergencyPDFURL = EmergencyTripSheetExporter.generatePDF(gymName: gym.name, athletes: roster)
+                                    if teamEmergencyPDFURL != nil {
+                                        Toast.show("Team Emergency Trip Sheet PDF ready")
+                                    }
+                                } label: {
+                                    Image(systemName: "cross.case.fill")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 30, height: 30)
+                                        .background(Color.danger, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Generate Emergency Sheet PDF")
+                            }
+                        }
                     }
                 }
             }
@@ -129,6 +144,10 @@ struct CompTeamRosterSection: View {
             )
             .presentationDetents([.large])
         }
+        .sheet(isPresented: $showAddCompKid) {
+            AddCompKidSheet(gymName: gym.name, coachName: coachName)
+                .presentationDetents([.large])
+        }
     }
 
     private func duesPill(_ status: String) -> some View {
@@ -144,6 +163,124 @@ struct CompTeamRosterSection: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(color, in: Capsule())
+    }
+}
+
+/// Form allowing any verified coach to add a comp kid directly onto the gym's team roster.
+struct AddCompKidSheet: View {
+    let gymName: String
+    let coachName: String
+
+    @Environment(\.modelContext) private var ctx
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var fullName = ""
+    @State private var handle = ""
+    @State private var ageGroup = "U15"
+    @State private var parentName = ""
+    @State private var parentPhone = ""
+    @State private var parentEmail = ""
+    @State private var emergencyContact = ""
+    @State private var medicalNotes = ""
+    @State private var duesDollars = 240
+    @State private var siblingDiscount = false
+    @State private var paymentPlan = false
+    @State private var waiverOnFile = true
+    @State private var initialNote = ""
+
+    private let ageGroups = ["U11", "U13", "U15", "U17", "U19"]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Comp Athlete") {
+                    TextField("Athlete Full Name", text: $fullName)
+                    HStack {
+                        Text("@").foregroundStyle(Color.muted)
+                        TextField("handle (optional)", text: $handle)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    Picker("Age Group", selection: $ageGroup) {
+                        ForEach(ageGroups, id: \.self) { Text($0).tag($0) }
+                    }
+                }
+
+                Section("Parent / Guardian & Emergency (Coaches Only)") {
+                    TextField("Parent / Guardian Name", text: $parentName)
+                    TextField("Parent Phone", text: $parentPhone).keyboardType(.phonePad)
+                    TextField("Parent Email", text: $parentEmail)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Emergency Contact (if different)", text: $emergencyContact)
+                    TextField("Medical Notes / Allergies", text: $medicalNotes)
+                    Toggle("Liability waiver signed on file", isOn: $waiverOnFile)
+                }
+
+                Section("Team Dues & Discounts") {
+                    Stepper("Season Fee: $\(duesDollars)", value: $duesDollars, in: 0...1000, step: 20)
+                    Toggle("Apply 15% Sibling Discount", isOn: $siblingDiscount)
+                    Toggle("3-Month Payment Plan", isOn: $paymentPlan)
+                }
+
+                Section("Initial Private Coach Note (Optional)") {
+                    TextField("e.g. Evaluated at tryout — great slab balance", text: $initialNote, axis: .vertical)
+                        .lineLimit(2...4)
+                }
+            }
+            .navigationTitle("Add Comp Kid")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Add Athlete") { saveAthlete() }
+                        .fontWeight(.bold)
+                        .disabled(fullName.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func saveAthlete() {
+        let cleanName = fullName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHandle: String = {
+            let raw = handle.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "").lowercased().filter { $0.isLetter || $0.isNumber || $0 == "_" }
+            if !raw.isEmpty { return raw }
+            let auto = cleanName.lowercased().replacingOccurrences(of: " ", with: "_").filter { $0.isLetter || $0.isNumber || $0 == "_" }
+            return auto.isEmpty ? "athlete_\(Int.random(in: 100...999))" : auto
+        }()
+        let cleanParent = parentName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEmergency = emergencyContact.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMedical = medicalNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanNote = initialNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notes: [CoachNote] = cleanNote.isEmpty ? [] : [CoachNote(authorCoach: coachName, text: cleanNote)]
+
+        ctx.insert(TeamAthlete(
+            gymName: gymName,
+            fullName: cleanName,
+            handle: cleanHandle,
+            ageGroup: ageGroup,
+            parentName: cleanParent.isEmpty ? "Parent on file" : cleanParent,
+            parentEmail: parentEmail.trimmingCharacters(in: .whitespacesAndNewlines),
+            parentPhone: parentPhone.trimmingCharacters(in: .whitespacesAndNewlines),
+            emergencyContactName: cleanEmergency.isEmpty ? (cleanParent.isEmpty ? "Parent on file" : cleanParent) : cleanEmergency,
+            emergencyContactPhone: parentPhone.trimmingCharacters(in: .whitespacesAndNewlines),
+            medicalNotes: cleanMedical.isEmpty ? "None reported" : cleanMedical,
+            waiverSigned: waiverOnFile,
+            waiverSignedBy: waiverOnFile ? (cleanParent.isEmpty ? "Parent on file" : cleanParent) : "",
+            waiverSignedAt: waiverOnFile ? .now : nil,
+            coachNotes: notes,
+            duesAmountCents: duesDollars * 100,
+            siblingDiscountPercent: siblingDiscount ? 15 : 0,
+            paymentPlanEnabled: paymentPlan,
+            installmentsPaid: 0,
+            installmentsTotal: paymentPlan ? 3 : 1,
+            duesStatus: duesDollars == 0 ? "Paid" : (paymentPlan ? "Plan" : "Pending")
+        ))
+        try? ctx.save()
+        Toast.show("Added \(cleanName) (\(ageGroup)) to \(gymName) Comp Team ✓")
+        dismiss()
     }
 }
 

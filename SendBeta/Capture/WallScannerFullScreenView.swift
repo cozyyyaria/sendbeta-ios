@@ -135,16 +135,20 @@ struct WallHoldCanvas: View {
             }
         }
 
-        // 3. Active holds: crisp, smooth white vector outline hugging each hold silhouette (Crux style)
+        // 3. Active holds: crisp 2-pass Crux outline (6pt subtle dark outer halo + 3pt solid white inner stroke)
         for hold in active {
             let isHighlighted = hold.id == highlightedHoldId
             let shape = hold.shapePath(in: rect)
-            var strokeCtx = ctx
-            strokeCtx.addFilter(.shadow(color: (isHighlighted ? Color.gold : .black).opacity(0.75), radius: isHighlighted ? 5 : 2.5))
-            strokeCtx.stroke(
+            let innerWidth: CGFloat = isHighlighted ? 3.8 : 3.0
+            ctx.stroke(
+                shape,
+                with: .color((isHighlighted ? Color.gold : Color.black).opacity(isHighlighted ? 0.55 : 0.38)),
+                style: StrokeStyle(lineWidth: innerWidth * 2.0, lineCap: .round, lineJoin: .round)
+            )
+            ctx.stroke(
                 shape,
                 with: .color(isHighlighted ? Color.gold : .white),
-                style: StrokeStyle(lineWidth: isHighlighted ? 3.8 : 3.0, lineCap: .round, lineJoin: .round)
+                style: StrokeStyle(lineWidth: innerWidth, lineCap: .round, lineJoin: .round)
             )
 
             if showNumbers, let num = orderLookup[hold.id] {
@@ -428,15 +432,15 @@ struct WallScannerFullScreenView: View {
             }
             .accessibilityLabel(spotlight ? "Turn off Spotlight" : "Turn on Spotlight")
 
-            Button { onRescan() } label: {
-                Label(scanning ? "Scanning…" : "Re-Scan", systemImage: "sparkles")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Color.ink)
-                    .padding(.horizontal, 12)
-                    .frame(height: 36)
-                    .background(Color.lime, in: Capsule())
+            Button { onUndo() } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(.ultraThinMaterial, in: Circle())
             }
-            .disabled(scanning)
+            .disabled(!canUndo)
+            .accessibilityLabel("Undo")
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16)

@@ -20,6 +20,9 @@ struct AuthView: View {
     @State private var password = ""
     @State private var selectedRole: AccountRole = .climber
     @State private var adminCode = ""
+    @State private var coachCredentials = ""
+    @State private var coachAvailability = ""
+    @State private var coachSpecialty = ""
     @State private var homeCity = "Toronto, ON"
     @State private var homeGymName = "The Rock Oasis"
     @State private var errorMessage: String?
@@ -133,7 +136,17 @@ struct AuthView: View {
             if selectedRole == .admin {
                 VStack(alignment: .leading, spacing: 4) {
                     inputField("Admin Invite Code", text: $adminCode, icon: "lock.shield.fill")
-                    Text("Code for gym admins/coaches: \(AuthManager.adminInviteCode)")
+                    Text("Head Coach / Gym Admin code: \(AuthManager.adminInviteCode)")
+                        .font(.caption2)
+                        .foregroundStyle(Color.muted)
+                }
+            } else if selectedRole == .coach {
+                VStack(alignment: .leading, spacing: 8) {
+                    inputField("Certifications (e.g. CEC L1, First Aid)", text: $coachCredentials, icon: "checkmark.seal.fill", capitalize: true)
+                    inputField("Availability (e.g. Part-Time Tue/Thu)", text: $coachAvailability, icon: "clock.fill", capitalize: true)
+                    inputField("Specialty (e.g. Footwork & Slab)", text: $coachSpecialty, icon: "figure.climbing", capitalize: true)
+                    inputField("Gym Coach Code (optional for instant verify)", text: $adminCode, icon: "key.fill")
+                    Text("Have code \(AuthManager.coachVerifyCode)? Enter it for instant verification — or leave blank to send a verification request to your gym's Head Coach.")
                         .font(.caption2)
                         .foregroundStyle(Color.muted)
                 }
@@ -186,11 +199,19 @@ struct AuthView: View {
                 .foregroundStyle(Color.muted)
 
             quickAccountRow(
-                title: "Admin / Coach (Ariana)",
+                title: "Head Coach / Admin (Ariana)",
                 credentials: "admin@sendbeta.app · admin123",
                 badge: "ADMIN",
                 badgeColor: .lime,
                 email: "admin@sendbeta.app"
+            )
+            Divider()
+            quickAccountRow(
+                title: "Part-Time Coach (Devon)",
+                credentials: "coach@sendbeta.app · coach123",
+                badge: "COACH",
+                badgeColor: Color(hex: 0x4ECDC4),
+                email: "coach@sendbeta.app"
             )
             Divider()
             quickAccountRow(
@@ -286,11 +307,18 @@ struct AuthView: View {
                 password: password,
                 role: selectedRole,
                 adminCode: adminCode,
+                coachCredentials: coachCredentials,
+                coachAvailability: coachAvailability,
+                coachSpecialty: coachSpecialty,
                 homeCity: homeCity,
                 homeGymName: homeGymName,
                 ctx: ctx
             )
-            Toast.show("Account created! Welcome, \(acc.displayName)")
+            if acc.role == .coach && !acc.isCoachVerified {
+                Toast.show("Coach account created — awaiting Head Coach verification")
+            } else {
+                Toast.show("Account created! Welcome, \(acc.displayName)")
+            }
         } catch {
             errorMessage = error.localizedDescription
         }

@@ -471,7 +471,7 @@ enum SendBetaSchemaV3: VersionedSchema {
     }
 }
 
-// MARK: - Current V4 Schema (Comp Team, Assignments, Mock Comps, Dues, Calendar, Waivers & Read Receipts)
+// MARK: - Frozen V4 Schema
 
 enum SendBetaSchemaV4: VersionedSchema {
     static let versionIdentifier = Schema.Version(4, 0, 0)
@@ -495,23 +495,49 @@ enum SendBetaSchemaV4: VersionedSchema {
     }
 }
 
+// MARK: - Current V5 Schema (Multi-Coach Staff & Coach Verification)
+
+enum SendBetaSchemaV5: VersionedSchema {
+    static let versionIdentifier = Schema.Version(5, 0, 0)
+    static var models: [any PersistentModel.Type] {
+        [
+            SendBetaSchemaV3.Gym.self,
+            SendBetaSchemaV3.Route.self,
+            SendBetaSchemaV3.Attempt.self,
+            TrainingLog.self,
+            ClimberProfile.self,
+            GymMembership.self,
+            GymBlackboardPost.self,
+            GymCompetition.self,
+            TeamAthlete.self,
+            TrainingAssignment.self,
+            MockCompEvent.self,
+            TeamCalendarEvent.self,
+            TeamRegistrationRequest.self,
+            TeamNewsItem.self,
+            TeamCoachMember.self,
+        ]
+    }
+}
+
 // MARK: - Migration Plan
 
 enum SendBetaMigrationPlan: SchemaMigrationPlan {
     static var schemas: [any VersionedSchema.Type] {
-        [SendBetaSchemaV1.self, SendBetaSchemaV2.self, SendBetaSchemaV3.self, SendBetaSchemaV4.self]
+        [SendBetaSchemaV1.self, SendBetaSchemaV2.self, SendBetaSchemaV3.self, SendBetaSchemaV4.self, SendBetaSchemaV5.self]
     }
     static var stages: [MigrationStage] {
         [
             .lightweight(fromVersion: SendBetaSchemaV1.self, toVersion: SendBetaSchemaV2.self),
             .lightweight(fromVersion: SendBetaSchemaV2.self, toVersion: SendBetaSchemaV3.self),
             .lightweight(fromVersion: SendBetaSchemaV3.self, toVersion: SendBetaSchemaV4.self),
+            .lightweight(fromVersion: SendBetaSchemaV4.self, toVersion: SendBetaSchemaV5.self),
         ]
     }
 }
 
 enum SendBetaStore {
-    static var schema: Schema { Schema(versionedSchema: SendBetaSchemaV4.self) }
+    static var schema: Schema { Schema(versionedSchema: SendBetaSchemaV5.self) }
 
     /// The app's container. Throws (it never deletes) if the store can't be opened or migrated.
     static func makeContainer(inMemory: Bool = false) throws -> ModelContainer {

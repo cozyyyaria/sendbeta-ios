@@ -18,6 +18,7 @@ struct CompTeamHubView: View {
         case assignments = "Assignments"
         case mockComps = "Mock Comps"
         case roster = "Roster"
+        case coaches = "Coaches"
         case dues = "Dues"
         case calendar = "Calendar"
         case admin = "Waivers & News"
@@ -29,6 +30,7 @@ struct CompTeamHubView: View {
     @Query private var profiles: [ClimberProfile]
     @Query(sort: \Route.createdAt, order: .reverse) private var allRoutes: [Route]
     @Query(sort: \TeamAthlete.fullName) private var allAthletes: [TeamAthlete]
+    @Query(sort: \TeamCoachMember.joinedAt) private var allCoaches: [TeamCoachMember]
     @Query(sort: \TrainingAssignment.createdAt, order: .reverse) private var allAssignments: [TrainingAssignment]
     @Query(sort: \MockCompEvent.date, order: .reverse) private var allMockComps: [MockCompEvent]
     @Query(sort: \TeamCalendarEvent.startDate) private var allEvents: [TeamCalendarEvent]
@@ -40,12 +42,22 @@ struct CompTeamHubView: View {
     @State private var selectedAgeGroup: String = "U17"
     @State private var showNewAssignment = false
     @State private var showNewMockComp = false
+    @State private var showAddCompKidQuick = false
     @State private var scoringComp: MockCompEvent?
     @State private var standingsCSVURL: URL?
+    @State private var verifyCodeInput = ""
 
     private var activeProfile: ClimberProfile? { profiles.first }
-    private var currentHandle: String { activeProfile?.handle ?? "cozyyyaria" }
-    private var currentCoachName: String { "Coach \(activeProfile?.displayName ?? "Maya")" }
+    private var currentHandle: String { auth.currentUser?.handle ?? activeProfile?.handle ?? "cozyyyaria" }
+    private var currentCoachName: String {
+        let first = (auth.currentUser?.displayName ?? activeProfile?.displayName ?? "Maya")
+            .split(separator: " ").first.map(String.init) ?? "Maya"
+        return "Coach \(first)"
+    }
+
+    private var gymCoaches: [TeamCoachMember] {
+        allCoaches.filter { $0.gymName.caseInsensitiveCompare(gym.name) == .orderedSame }
+    }
 
     private var gymRoutes: [Route] {
         allRoutes.filter { $0.gym?.name.caseInsensitiveCompare(gym.name) == .orderedSame }
@@ -96,6 +108,9 @@ struct CompTeamHubView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 headerCard
+                if auth.isPendingCoachVerification {
+                    pendingCoachBanner
+                }
                 roleSwitcher
                 sectionTabs
 
@@ -116,6 +131,14 @@ struct CompTeamHubView: View {
                             assignments: assignments,
                             mockComps: mockComps,
                             events: events
+                        )
+                    case .coaches:
+                        CompTeamCoachesSection(
+                            gym: gym,
+                            coaches: gymCoaches,
+                            isAdmin: auth.isAdmin,
+                            hasCoachAccess: auth.hasCoachAccess,
+                            currentCoachName: currentCoachName
                         )
                     case .dues:
                         CompTeamDuesSection(
@@ -151,7 +174,13 @@ struct CompTeamHubView: View {
         .navigationTitle("\(gym.chipLabel) Team")
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            role = auth.currentUser?.role.defaultTeamPerspective ?? .athlete
+            if auth.hasCoachAccess {
+                role = .coach
+            } else if auth.currentUser?.role == .parent {
+                role = .parent
+            } else {
+                role = .athlete
+            }
             // Auto-sync any sends/flashes logged on the gym's routes directly into active assignments
             AssignmentSyncEngine.syncFromRoutes(
                 assignments: assignments,
@@ -191,12 +220,54 @@ struct CompTeamHubView: View {
             )
             .presentationDetents([.large])
         }
+        .sheet(isPresented: $showAddCompKidQuick) {
+            AddCompKidSheet(gymName: gym.name, coachName: currentCoachName)
+                .presentationDetents([.large])
+        }
+    }
+
+    private var pendingCoachBanner: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Coach Verification Pending", systemImage: "clock.badge.exclamationmark")
+                .font(.subheadline.weight(.heavy))
+                .foregroundStyle(Color.coral)
+            Text("Your gym's Head Coach will verify your coach profile shortly. Have your gym's coach code (\(AuthManager.coachVerifyCode))? Enter it below to unlock coaching tools immediately:")
+                .font(.caption)
+                .foregroundStyle(Color.muted)
+            HStack(spacing: 8) {
+                TextField("Enter code (e.g. COACH-2026)", text: $verifyCodeInput)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .padding(10)
+                    .background(Color.paper, in: RoundedRectangle(cornerRadius: 10))
+                Button("Verify") {
+                    if auth.verifyCurrentCoach(withCode: verifyCodeInput, in: ctx) {
+                        role = .coach
+                        verifyCodeInput = ""
+                        Toast.show("Coach account verified ✓")
+                    } else {
+                        Toast.show("Invalid coach code — try \(AuthManager.coachVerifyCode)")
+                    }
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Color.ink)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.lime, in: Capsule())
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.coral.opacity(0.6), lineWidth: 1.5))
     }
 
     // MARK: - Header & Role Switcher
 
     private var headerCard: some View {
         let pendingWaivers = requests.filter { $0.status == "Pending" }.count
+        let pendingCoachCount = gymCoaches.filter { $0.verificationStatus == "Pending" }.count
+        let verifiedCoachCount = gymCoaches.filter(\.isVerified).count
         let overdueDues = roster.filter { $0.duesStatus == "Overdue" }.count
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
@@ -205,13 +276,21 @@ struct CompTeamHubView: View {
                     Text("\(gym.name) Team")
                         .font(.title2.weight(.heavy))
                         .foregroundStyle(.white)
-                    Text("\(roster.count) athletes · \(assignments.count) assignments · \(mockComps.count) mock comps")
+                    Text("\(roster.count) athletes · \(verifiedCoachCount) coaches · \(assignments.count) assignments")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.75))
                 }
                 Spacer()
-                if role == .coach && (pendingWaivers > 0 || overdueDues > 0) {
+                if role == .coach && (pendingWaivers > 0 || overdueDues > 0 || (auth.isAdmin && pendingCoachCount > 0)) {
                     VStack(alignment: .trailing, spacing: 4) {
+                        if auth.isAdmin && pendingCoachCount > 0 {
+                            Text("\(pendingCoachCount) Coach Req")
+                                .font(.caption2.weight(.heavy))
+                                .foregroundStyle(Color.ink)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color(hex: 0x4ECDC4), in: Capsule())
+                        }
                         if pendingWaivers > 0 {
                             Text("\(pendingWaivers) Pending")
                                 .font(.caption2.weight(.heavy))
@@ -240,9 +319,21 @@ struct CompTeamHubView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(Color.lime)
             } else {
-                Label("Coach view: private notes, emergency sheets & billing unlocked", systemImage: "lock.shield.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.8))
+                HStack(spacing: 8) {
+                    Label("\(currentCoachName) · Verified Coach ✓", systemImage: "checkmark.seal.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                    Spacer()
+                    Button { showAddCompKidQuick = true } label: {
+                        Label("+ Add Kid", systemImage: "person.badge.plus")
+                            .font(.caption2.weight(.heavy))
+                            .foregroundStyle(Color.ink)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.lime, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .padding(16)
@@ -251,7 +342,7 @@ struct CompTeamHubView: View {
 
     private var roleSwitcher: some View {
         Group {
-            if auth.isAdmin {
+            if auth.hasCoachAccess {
                 Picker("View as", selection: $role) {
                     ForEach(TeamRolePerspective.allCases) { Text($0.rawValue).tag($0) }
                 }
@@ -260,7 +351,9 @@ struct CompTeamHubView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "person.badge.shield.checkmark.fill")
                         .foregroundStyle(Color.sbGreen)
-                    Text("Signed in as \(auth.currentUser?.role.rawValue ?? "Climber") · Admin/Coach tools locked")
+                    Text(auth.isPendingCoachVerification
+                         ? "Coach verification pending · Sensitive team info locked"
+                         : "Signed in as \(auth.currentUser?.role.rawValue ?? "Climber") · Admin/Coach tools locked")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.muted)
                     Spacer()
@@ -302,8 +395,9 @@ struct CompTeamHubView: View {
                 .multilineTextAlignment(.center)
             Button {
                 SeedData.seedCompTeamIfNeeded(gymName: gym.name, in: ctx)
+                SeedData.seedCoachesIfNeeded(gymName: gym.name, in: ctx)
                 try? ctx.save()
-                Toast.show("Initialized \(gym.chipLabel) Comp Team")
+                Toast.show("Initialized \(gym.chipLabel) Comp Team & Coaches")
             } label: {
                 Label("Initialize Sample Comp Team", systemImage: "sparkles")
             }

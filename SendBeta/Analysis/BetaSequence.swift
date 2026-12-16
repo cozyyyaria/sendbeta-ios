@@ -159,6 +159,37 @@ struct ScannedHold: Identifiable, Codable, Hashable, Sendable {
         }
     }
 
+    /// Scales the hold's outline and bounding box proportionally around its center `(x, y)`.
+    mutating func scale(by factor: Double) {
+        let f = min(max(factor, 0.35), 3.0)
+        w = min(max(w * f, 0.012), 0.45)
+        h = min(max(h * f, 0.012), 0.45)
+        if let pts = contour, pts.count >= 3 {
+            contour = pts.map { p in
+                NormPoint(
+                    x: min(max(x + (p.x - x) * f, 0), 1),
+                    y: min(max(y + (p.y - y) * f, 0), 1)
+                )
+            }
+        }
+    }
+
+    /// Builds a true pixel-circular normalized polygon contour (never stretched on portrait photos).
+    static func circleContour(
+        center: NormPoint,
+        radiusX: Double,
+        radiusY: Double,
+        segments: Int = 24
+    ) -> [NormPoint] {
+        (0..<segments).map { i in
+            let theta = Double(i) * (2.0 * .pi / Double(segments))
+            return NormPoint(
+                x: min(max(center.x + cos(theta) * radiusX, 0), 1),
+                y: min(max(center.y + sin(theta) * radiusY, 0), 1)
+            )
+        }
+    }
+
     /// Smooth closed quadratic-curve spline passing cleanly around a hold's boundary points.
     static func smoothClosedPath(points: [CGPoint]) -> Path {
         var path = Path()

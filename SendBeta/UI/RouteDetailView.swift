@@ -492,14 +492,12 @@ struct RouteDetailView: View {
 
     private func savePhoto(_ image: UIImage) async {
         detectingHolds = true
-        let res = await DataStore.setPhotoWithAutoDetect(image, on: route, in: ctx)
+        let saved = await DataStore.setPhoto(image, on: route, in: ctx)
         detectingHolds = false
-        if !res.saved {
+        if !saved {
             Toast.show("Couldn't read that image")
-        } else if res.activeCount > 0 {
-            Toast.show("Photo added · Auto-detected \(res.activeCount) holds (\(res.totalDetected) total)")
         } else {
-            Toast.show("Photo added. Tap it to mark your beta.")
+            Toast.show("Photo added · Tap it to outline holds Crux-style")
         }
     }
 }

@@ -3,7 +3,8 @@ import CryptoKit
 import SwiftData
 
 enum AccountRole: String, CaseIterable, Codable, Identifiable, Sendable {
-    case admin = "Gym Admin / Coach"
+    case admin = "Gym Admin / Head Coach"
+    case coach = "Team Coach"
     case climber = "Climber / Athlete"
     case parent = "Parent / Guardian"
 
@@ -12,16 +13,18 @@ enum AccountRole: String, CaseIterable, Codable, Identifiable, Sendable {
     var shortBadge: String {
         switch self {
         case .admin: "ADMIN"
+        case .coach: "COACH"
         case .climber: "CLIMBER"
         case .parent: "PARENT"
         }
     }
 
     var isAdmin: Bool { self == .admin }
+    var isCoachRole: Bool { self == .admin || self == .coach }
 
     var defaultTeamPerspective: TeamRolePerspective {
         switch self {
-        case .admin: .coach
+        case .admin, .coach: .coach
         case .climber: .athlete
         case .parent: .parent
         }
@@ -40,6 +43,9 @@ struct UserAccount: Identifiable, Codable, Hashable, Sendable {
     var bio: String = ""
     var avatarHex: UInt32 = 0xD9FF52
     var favoriteStyle: String = "Overhang"
+    var isCoachVerified: Bool = false
+    var coachCredentials: String = ""
+    var coachAvailability: String = ""
     var isBuiltInDemo: Bool = false
     var createdAt: Date = .now
 
@@ -76,6 +82,7 @@ enum AuthError: LocalizedError, Equatable {
 @Observable
 final class AuthManager {
     static let adminInviteCode = "SENDBETA-ADMIN"
+    static let coachVerifyCode = "COACH-2026"
 
     private(set) var accounts: [UserAccount] = []
     private(set) var currentUser: UserAccount?
@@ -86,6 +93,16 @@ final class AuthManager {
 
     var isSignedIn: Bool { currentUser != nil }
     var isAdmin: Bool { currentUser?.role.isAdmin == true }
+    /// True for Gym Admins/Head Coaches AND verified Team Coaches.
+    var hasCoachAccess: Bool {
+        guard let u = currentUser else { return false }
+        return u.role == .admin || (u.role == .coach && u.isCoachVerified)
+    }
+    /// True when a coach signed up without a gym verification code and is awaiting Head Coach approval.
+    var isPendingCoachVerification: Bool {
+        guard let u = currentUser else { return false }
+        return u.role == .coach && !u.isCoachVerified
+    }
 
     init(
         storageURL: URL? = AuthManager.defaultStorageURL(),
@@ -147,6 +164,9 @@ final class AuthManager {
         password: String,
         role: AccountRole,
         adminCode: String = "",
+        coachCredentials: String = "",
+        coachAvailability: String = "",
+        coachSpecialty: String = "Bouldering & Technique",
         homeCity: String = "Toronto, ON",
         homeGymName: String = "The Rock Oasis",
         ctx: ModelContext? = nil
@@ -162,12 +182,21 @@ final class AuthManager {
             throw AuthError.emailAlreadyExists
         }
 
+        let cleanCode = adminCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if role == .admin {
-            let cleanCode = adminCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             guard cleanCode == Self.adminInviteCode else {
                 throw AuthError.invalidAdminCode
             }
         }
+
+        // Coaches verify immediately if they enter COACH-2026 or SENDBETA-ADMIN; otherwise enter Pending verification
+        let verifiedImmediately: Bool = {
+            if role == .admin { return true }
+            if role == .coach {
+                return cleanCode == Self.coachVerifyCode || cleanCode == Self.adminInviteCode
+            }
+            return false
+        }()
 
         let cleanHandle: String = {
             let raw = handle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -179,6 +208,10 @@ final class AuthManager {
             return fallback.isEmpty ? "climber" : fallback
         }()
 
+        let finalGym = homeGymName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "The Rock Oasis" : homeGymName
+        let cleanCreds = coachCredentials.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAvail = coachAvailability.trimmingCharacters(in: .whitespacesAndNewlines)
+
         let newAccount = UserAccount(
             displayName: cleanName,
             handle: cleanHandle,
@@ -186,13 +219,67 @@ final class AuthManager {
             passwordHash: Self.hashPassword(password, email: cleanEmail),
             role: role,
             homeCity: homeCity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Toronto, ON" : homeCity,
-            homeGymName: homeGymName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "The Rock Oasis" : homeGymName,
+            homeGymName: finalGym,
+            avatarHex: role == .admin ? 0xD9FF52 : (role == .coach ? 0x4ECDC4 : (role == .parent ? 0xB69AFF : 0x79B9FF)),
+            isCoachVerified: verifiedImmediately,
+            coachCredentials: cleanCreds,
+            coachAvailability: cleanAvail,
             isBuiltInDemo: false
         )
         accounts.append(newAccount)
         saveAccounts()
         activate(newAccount, ctx: ctx)
+
+        // Register coach in the gym's multi-coach staff roster (Verified or Pending admin review)
+        if let ctx, role == .coach || role == .admin {
+            let existingCoaches = (try? ctx.fetch(FetchDescriptor<TeamCoachMember>())) ?? []
+            if !existingCoaches.contains(where: { $0.email.caseInsensitiveCompare(cleanEmail) == .orderedSame && $0.gymName.caseInsensitiveCompare(finalGym) == .orderedSame }) {
+                ctx.insert(TeamCoachMember(
+                    gymName: finalGym,
+                    fullName: cleanName,
+                    handle: cleanHandle,
+                    email: cleanEmail,
+                    coachRole: role == .admin ? "Head Coach" : "Part-Time Coach",
+                    specialty: coachSpecialty.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Bouldering & Technique" : coachSpecialty,
+                    availability: cleanAvail.isEmpty ? "Part-Time · Flexible" : cleanAvail,
+                    credentials: cleanCreds.isEmpty ? "Submitted at sign-up" : cleanCreds,
+                    assignedGroups: ["U15", "U17"],
+                    verificationStatus: verifiedImmediately ? "Verified" : "Pending",
+                    verifiedBy: verifiedImmediately ? "Gym Coach Code" : "",
+                    verifiedAt: verifiedImmediately ? .now : nil
+                ))
+                try? ctx.save()
+            }
+        }
         return newAccount
+    }
+
+    /// Marks a coach account verified (called when Head Coach / Gym Admin approves a pending coach).
+    func markCoachAccountVerified(email: String) {
+        let clean = email.lowercased()
+        if let idx = accounts.firstIndex(where: { $0.email.lowercased() == clean }) {
+            accounts[idx].isCoachVerified = true
+            if currentUser?.id == accounts[idx].id {
+                currentUser = accounts[idx]
+            }
+            saveAccounts()
+        }
+    }
+
+    /// Lets a pending coach verify immediately with their gym's coach verification code (`COACH-2026`).
+    func verifyCurrentCoach(withCode code: String, in ctx: ModelContext) -> Bool {
+        let clean = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard clean == Self.coachVerifyCode || clean == Self.adminInviteCode,
+              let active = currentUser else { return false }
+        markCoachAccountVerified(email: active.email)
+        let coaches = (try? ctx.fetch(FetchDescriptor<TeamCoachMember>())) ?? []
+        for c in coaches where c.email.caseInsensitiveCompare(active.email) == .orderedSame {
+            c.verificationStatus = "Verified"
+            c.verifiedBy = "Gym Coach Code"
+            c.verifiedAt = .now
+        }
+        try? ctx.save()
+        return true
     }
 
     func updateCurrentAccount(
@@ -253,7 +340,7 @@ final class AuthManager {
                     memberHandle: account.handle,
                     memberDisplayName: account.displayName,
                     isHomeGym: true,
-                    role: account.role.isAdmin ? "Admin" : "Member"
+                    role: account.role.isAdmin ? "Admin" : (account.role == .coach ? "Coach" : "Member")
                 ))
             }
         }
@@ -269,7 +356,7 @@ final class AuthManager {
     }
 
     private func ensureBuiltInAccounts() {
-        let presets: [(id: String, name: String, handle: String, email: String, password: String, role: AccountRole, gym: String)] = [
+        let presets: [(id: String, name: String, handle: String, email: String, password: String, role: AccountRole, gym: String, verified: Bool, creds: String, avail: String)] = [
             (
                 id: "builtin-admin",
                 name: "Ariana Cruz",
@@ -277,7 +364,22 @@ final class AuthManager {
                 email: "admin@sendbeta.app",
                 password: "admin123",
                 role: .admin,
-                gym: "The Rock Oasis"
+                gym: "The Rock Oasis",
+                verified: true,
+                creds: "CEC Comp Coach · First Aid & CPR",
+                avail: "Tue/Thu 5–8 PM · Sat Comps"
+            ),
+            (
+                id: "builtin-coach-devon",
+                name: "Devon Brooks",
+                handle: "coachdevon",
+                email: "coach@sendbeta.app",
+                password: "coach123",
+                role: .coach,
+                gym: "The Rock Oasis",
+                verified: true,
+                creds: "CEC Level 1 · SafeSport Certified",
+                avail: "Mon/Wed 5:30–8 PM · Sub Thu"
             ),
             (
                 id: "builtin-test-climber",
@@ -286,7 +388,10 @@ final class AuthManager {
                 email: "test@sendbeta.app",
                 password: "test123",
                 role: .climber,
-                gym: "The Rock Oasis"
+                gym: "The Rock Oasis",
+                verified: false,
+                creds: "",
+                avail: ""
             ),
             (
                 id: "builtin-test-parent",
@@ -295,7 +400,10 @@ final class AuthManager {
                 email: "parent@sendbeta.app",
                 password: "parent123",
                 role: .parent,
-                gym: "The Rock Oasis"
+                gym: "The Rock Oasis",
+                verified: false,
+                creds: "",
+                avail: ""
             ),
         ]
 
@@ -311,8 +419,11 @@ final class AuthManager {
                     role: p.role,
                     homeCity: "Toronto, ON",
                     homeGymName: p.gym,
-                    bio: p.role.isAdmin ? "Gym Admin & Head Coach · Building better beta on SendBeta." : "Climbing smarter beta and logging sends on SendBeta.",
-                    avatarHex: p.role == .admin ? 0xD9FF52 : (p.role == .climber ? 0x79B9FF : 0xB69AFF),
+                    bio: p.role.isCoachRole ? "Comp Team Coach · Helping athletes climb smarter beta." : "Climbing smarter beta and logging sends on SendBeta.",
+                    avatarHex: p.role == .admin ? 0xD9FF52 : (p.role == .coach ? 0x4ECDC4 : (p.role == .climber ? 0x79B9FF : 0xB69AFF)),
+                    isCoachVerified: p.verified,
+                    coachCredentials: p.creds,
+                    coachAvailability: p.avail,
                     isBuiltInDemo: true
                 ))
                 changed = true

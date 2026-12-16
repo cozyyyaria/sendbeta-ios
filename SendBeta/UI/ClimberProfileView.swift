@@ -112,12 +112,25 @@ struct ClimberProfileView: View {
                             .font(.title2.weight(.heavy))
                             .foregroundStyle(.white)
                         if user.isCurrentUser {
-                            Text(auth.currentUser?.role.shortBadge ?? "YOU")
+                            let badgeText: String = {
+                                guard let acc = auth.currentUser else { return "YOU" }
+                                if acc.role == .coach {
+                                    return acc.isCoachVerified ? "COACH ✓" : "COACH · PENDING"
+                                }
+                                return acc.role.shortBadge
+                            }()
+                            let badgeColor: Color = {
+                                guard let acc = auth.currentUser else { return .sbBlue }
+                                if acc.role.isAdmin { return .lime }
+                                if acc.role == .coach { return acc.isCoachVerified ? Color(hex: 0x4ECDC4) : .gold }
+                                return .sbBlue
+                            }()
+                            Text(badgeText)
                                 .font(.caption2.weight(.heavy))
                                 .foregroundStyle(Color.ink)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
-                                .background(auth.isAdmin ? Color.lime : Color.sbBlue, in: Capsule())
+                                .background(badgeColor, in: Capsule())
                         }
                     }
                     Text("@\(user.handle) · \(user.homeCity)")
@@ -536,14 +549,22 @@ struct ClimberProfileView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(acc.email).font(.subheadline.weight(.bold)).foregroundStyle(Color.ink)
                         Text(acc.role.rawValue).font(.caption).foregroundStyle(Color.muted)
+                        if acc.role == .coach && !acc.coachAvailability.isEmpty {
+                            Text(acc.coachAvailability).font(.caption2).foregroundStyle(Color.muted)
+                        }
                     }
                     Spacer()
-                    Text(acc.role.shortBadge)
+                    Text(acc.role == .coach ? (acc.isCoachVerified ? "COACH ✓" : "PENDING") : acc.role.shortBadge)
                         .font(.caption2.weight(.heavy))
                         .foregroundStyle(Color.ink)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
-                        .background(acc.role.isAdmin ? Color.lime : Color.sbBlue.opacity(0.6), in: Capsule())
+                        .background(
+                            acc.role.isAdmin
+                                ? Color.lime
+                                : (acc.role == .coach ? (acc.isCoachVerified ? Color(hex: 0x4ECDC4) : Color.gold) : Color.sbBlue.opacity(0.6)),
+                            in: Capsule()
+                        )
                 }
             }
 

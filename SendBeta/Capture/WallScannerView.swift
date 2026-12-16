@@ -407,7 +407,7 @@ struct WallScannerView: View {
                     }
                 }
 
-                // Photo & Scan Controls
+                // Photo Controls (Crux-style tap-to-outline — no auto-scan)
                 HStack(spacing: 10) {
                     PhotosPicker(selection: $selectedItem, matching: .images) {
                         Text("Pick Photo")
@@ -415,18 +415,11 @@ struct WallScannerView: View {
                     .buttonStyle(OutlineButtonStyle(compact: true))
 
                     if !holds.isEmpty {
-                        Button("Match Taps") {
-                            Task { await runGuidedMatch() }
+                        Button("Clear Holds") {
+                            clearAllHolds()
                         }
                         .buttonStyle(OutlineButtonStyle(compact: true))
-                        .disabled(scanning)
                     }
-
-                    Button(scanning ? "Detecting…" : "Re-Scan") {
-                        Task { await runHoldScan() }
-                    }
-                    .buttonStyle(PrimaryButtonStyle(compact: true))
-                    .disabled(wallImage == nil || scanning)
                 }
 
                 // Candidate Route Switcher (CIELAB clustered routes)
@@ -1143,7 +1136,7 @@ struct WallScannerView: View {
     }
 
     private func loadWallImage(_ ui: UIImage) {
-        wallImage = ui
+        wallImage = ui.normalizedUpImage()
         quality = WallImageQualityChecker.analyze(ui)
         holds = []
         clusters = []
@@ -1154,7 +1147,8 @@ struct WallScannerView: View {
         holdCropCache = [:]
         rejectedPoints = []
         exportedYOLOURL = nil
-        Task { await runHoldScan() }
+        tool = .addHold
+        Toast.show("Tap any hold on the wall to outline it")
     }
 
     private func recluster() {

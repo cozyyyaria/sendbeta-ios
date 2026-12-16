@@ -1212,7 +1212,6 @@ private struct NewCustomClimbSheet: View {
     @State private var pickedItem: PhotosPickerItem?
     @State private var pickedImage: UIImage?
     @State private var showCamera = false
-    @State private var autoDetect = true
     @State private var saving = false
 
     var body: some View {
@@ -1237,7 +1236,6 @@ private struct NewCustomClimbSheet: View {
                             }
                         }
                     }
-                    Toggle("Auto-outline holds before opening editor", isOn: $autoDetect)
                 }
 
                 Section("Custom Climb Details") {
@@ -1312,11 +1310,7 @@ private struct NewCustomClimbSheet: View {
         ctx.insert(route)
         try? ctx.save()
 
-        if autoDetect {
-            _ = await DataStore.setPhotoWithAutoDetect(pickedImage, on: route, in: ctx)
-        } else {
-            _ = await DataStore.setPhoto(pickedImage, on: route, in: ctx)
-        }
+        _ = await DataStore.setPhoto(pickedImage, on: route, in: ctx)
 
         dismiss()
         onCreated(route)

@@ -534,3 +534,65 @@ final class TeamNewsItem {
         }
     }
 }
+
+/// A coach on a gym's comp team staff (supports multiple part-time, assistant, and head coaches
+/// with explicit verification status so gyms can approve who gets access to athletes & medical info).
+@Model
+final class TeamCoachMember {
+    var gymName: String
+    var fullName: String
+    var handle: String
+    var email: String
+    var coachRole: String // "Head Coach" | "Assistant Coach" | "Part-Time Coach" | "Guest / Sub Coach"
+    var specialty: String
+    var availability: String // e.g. "Tue/Thu 5–8 PM · Sat"
+    var credentials: String  // e.g. "CEC Level 2 · First Aid"
+    var assignedGroupsCSV: String // e.g. "U15,U17"
+    var verificationStatus: String // "Verified" | "Pending" | "Declined"
+    var verifiedBy: String
+    var verifiedAt: Date?
+    var joinedAt: Date
+
+    init(
+        gymName: String,
+        fullName: String,
+        handle: String,
+        email: String,
+        coachRole: String = "Assistant Coach",
+        specialty: String = "Bouldering & Technique",
+        availability: String = "Part-Time · Evenings",
+        credentials: String = "First Aid & SafeSport",
+        assignedGroups: [String] = ["U15", "U17"],
+        verificationStatus: String = "Pending",
+        verifiedBy: String = "",
+        verifiedAt: Date? = nil,
+        joinedAt: Date = .now
+    ) {
+        self.gymName = gymName
+        self.fullName = fullName
+        self.handle = handle
+        self.email = email
+        self.coachRole = coachRole
+        self.specialty = specialty
+        self.availability = availability
+        self.credentials = credentials
+        self.assignedGroupsCSV = assignedGroups.joined(separator: ",")
+        self.verificationStatus = verificationStatus
+        self.verifiedBy = verifiedBy
+        self.verifiedAt = verifiedAt
+        self.joinedAt = joinedAt
+    }
+
+    var isVerified: Bool { verificationStatus == "Verified" }
+    var isPending: Bool { verificationStatus == "Pending" }
+
+    var initials: String {
+        let parts = fullName.split(separator: " ")
+        if parts.count >= 2 { return "\(parts[0].prefix(1))\(parts[1].prefix(1))".uppercased() }
+        return String(fullName.prefix(2)).uppercased()
+    }
+
+    var assignedGroups: [String] {
+        assignedGroupsCSV.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+}
