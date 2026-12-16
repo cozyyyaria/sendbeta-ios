@@ -29,6 +29,7 @@ struct RouteDetailView: View {
     @State private var pendingReplace: PhotoSource?
     @State private var confirmRemovePhoto = false
     @State private var detectingHolds = false
+    @State private var dimPhotoPreview = true
 
     private enum PhotoSource { case camera, library }
 
@@ -167,7 +168,7 @@ struct RouteDetailView: View {
                 .ignoresSafeArea()
         }
         .task(id: route.photoFileName) {
-            photo = await MediaFiles.loadPhoto(route.photoFileName, maxPixel: 1280)
+            photo = await MediaFiles.loadPhoto(route.photoFileName, maxPixel: 1280)?.normalizedUpImage()
         }
     }
 
@@ -301,11 +302,33 @@ struct RouteDetailView: View {
                 }
             }
             if route.photoFileName != nil {
-                RoutePhotoCanvas(image: photo, marks: marks, betaPayload: betaPayload, compact: true)
-                    .frame(height: 260)
+                ZStack(alignment: .topTrailing) {
+                    RoutePhotoCanvas(
+                        image: photo,
+                        marks: marks,
+                        betaPayload: betaPayload,
+                        compact: true,
+                        dimBackground: dimPhotoPreview && !betaPayload.holds.filter(\.inActiveRoute).isEmpty
+                    )
+                    .frame(height: 280)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .contentShape(Rectangle())
                     .onTapGesture { pushed = .photoEditor(route) }
+
+                    if !betaPayload.holds.filter(\.inActiveRoute).isEmpty {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { dimPhotoPreview.toggle() }
+                        } label: {
+                            Label(dimPhotoPreview ? "Spotlight" : "Full Wall", systemImage: dimPhotoPreview ? "sun.max.fill" : "sun.max")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(dimPhotoPreview ? Color.ink : .white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(dimPhotoPreview ? Color.lime : Color.black.opacity(0.6), in: Capsule())
+                        }
+                        .padding(10)
+                    }
+                }
                 if !betaPayload.steps.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -457,7 +480,7 @@ struct RouteDetailView: View {
 
     /// A new photo clears the markers placed on the old one, so ask first if there are any.
     private func choose(_ source: PhotoSource) {
-        if marks.isEmpty { open(source) } else { pendingReplace = source }
+        if marks.isEmpty && betaPayload.holds.isEmpty && betaPayload.steps.isEmpty { open(source) } else { pendingReplace = source }
     }
 
     private func open(_ source: PhotoSource) {

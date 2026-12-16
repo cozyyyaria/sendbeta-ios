@@ -75,6 +75,8 @@ enum NearbyGymSearch {
 /// and `posts/{id}/comments`) once `firebase-ios-sdk` (`FirebaseAuth`, `FirebaseFirestore`) is added via Xcode SPM.
 struct SocialFeedView: View {
     @Query private var profiles: [ClimberProfile]
+    @Query(sort: \Gym.sortOrder) private var gyms: [Gym]
+    @Query private var memberships: [GymMembership]
     @State private var visibility: SendVisibility = .public
     @State private var askBeta = true
     @State private var routeName = ""
@@ -89,10 +91,57 @@ struct SocialFeedView: View {
     private var authorName: String { activeProfile?.displayName ?? "You" }
     private var homeGymName: String { activeProfile?.homeGymName ?? "Home Gym" }
     private var homeCity: String { activeProfile?.homeCity ?? "Toronto, ON" }
+    private var homeGym: Gym? {
+        if let name = memberships.first(where: \.isHomeGym)?.gymName ?? activeProfile?.homeGymName,
+           let g = gyms.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+            return g
+        }
+        return gyms.first
+    }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
+                // Quick shortcuts to Home Gym Hub & Public Climber Profile
+                HStack(spacing: 10) {
+                    if let homeGym {
+                        NavigationLink(value: AppRoute.gymHome(homeGym)) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label("Gym Home", systemImage: "building.2.fill")
+                                    .font(.caption.weight(.heavy))
+                                    .foregroundStyle(Color.sbGreen)
+                                Text(homeGym.chipLabel)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(Color.ink)
+                                    .lineLimit(1)
+                                Text("Board · Comps · Ranks")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.muted)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .card(padding: 12)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    NavigationLink(value: AppRoute.profile(nil)) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("My Profile", systemImage: "person.crop.circle.fill")
+                                .font(.caption.weight(.heavy))
+                                .foregroundStyle(Color.ink)
+                            Text("@\(authorHandle)")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(Color.ink)
+                                .lineLimit(1)
+                            Text("Heatmap · Streaks · Stats")
+                                .font(.caption2)
+                                .foregroundStyle(Color.muted)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .card(padding: 12)
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 // Share Composer
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Share Send or Ask for Beta").font(.headline).foregroundStyle(Color.ink)

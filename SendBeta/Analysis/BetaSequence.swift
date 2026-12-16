@@ -43,6 +43,58 @@ enum GripType: String, CaseIterable, Codable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+enum HoldRole: String, CaseIterable, Codable, Identifiable, Sendable {
+    case start = "Start"
+    case hand = "Hand"
+    case foot = "Foot"
+    case finish = "Finish"
+
+    var id: String { rawValue }
+
+    var strokeColor: Color {
+        switch self {
+        case .start: Color.sbGreen
+        case .hand: Color.lime
+        case .foot: Color.sbBlue
+        case .finish: Color.coral
+        }
+    }
+
+    var badgeTextColor: Color {
+        switch self {
+        case .start, .finish: .white
+        case .hand, .foot: .ink
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .start: "START"
+        case .hand: "HAND"
+        case .foot: "FOOT"
+        case .finish: "TOP"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .start: "play.fill"
+        case .hand: "hand.raised.fill"
+        case .foot: "shoeprints.fill"
+        case .finish: "flag.checkered"
+        }
+    }
+
+    var next: HoldRole {
+        switch self {
+        case .start: .hand
+        case .hand: .foot
+        case .foot: .finish
+        case .finish: .start
+        }
+    }
+}
+
 /// One detected or manually dropped hold on a wall photo (normalized 0...1).
 struct ScannedHold: Identifiable, Codable, Hashable, Sendable {
     var id: String
@@ -59,6 +111,16 @@ struct ScannedHold: Identifiable, Codable, Hashable, Sendable {
     var inActiveRoute: Bool = true
     /// Optional normalized polygon outline hugging the real hold shape (0...1 in image coordinates).
     var contour: [NormPoint]? = nil
+    /// Explicit climbing role assigned on the interactive canvas (Start, Hand, Foot, Finish).
+    var role: HoldRole? = nil
+    /// Optional explicit sequence number (1, 2, 3...) shown directly on the hold outline.
+    var sequenceNumber: Int? = nil
+
+    /// Effective role for styling: explicit role, or `.start` if marked as a start candidate.
+    var effectiveRole: HoldRole {
+        if let role { return role }
+        return isStartCandidate ? .start : .hand
+    }
 
     /// Builds a smooth closed Path reshaped to match the hold's detected contour (or an organic oval fallback).
     func shapePath(in rect: CGRect) -> Path {
@@ -71,6 +133,30 @@ struct ScannedHold: Identifiable, Codable, Hashable, Sendable {
         let hw = max(w * rect.width, 22)
         let hh = max(h * rect.height, 22)
         return Path(ellipseIn: CGRect(x: cx - hw / 2, y: cy - hh / 2, width: hw, height: hh))
+    }
+
+    /// Accurate hit-testing: tests `shapePath(in:).contains(screenPoint)` first for irregular holds & volumes,
+    /// then falls back to a small touch target around the center for tiny foot chips.
+    func contains(screenPoint: CGPoint, in rect: CGRect, fallbackRadius: CGFloat = 18) -> Bool {
+        if shapePath(in: rect).contains(screenPoint) {
+            return true
+        }
+        let cx = rect.minX + x * rect.width
+        let cy = rect.minY + y * rect.height
+        return hypot(cx - screenPoint.x, cy - screenPoint.y) <= fallbackRadius
+    }
+
+    /// Moves the hold center AND shifts its polygon contour by the same delta so the outline never detaches.
+    mutating func translate(to newCenter: NormPoint) {
+        let dx = newCenter.x - x
+        let dy = newCenter.y - y
+        x = min(max(newCenter.x, 0), 1)
+        y = min(max(newCenter.y, 0), 1)
+        if let pts = contour {
+            contour = pts.map { p in
+                NormPoint(x: min(max(p.x + dx, 0), 1), y: min(max(p.y + dy, 0), 1))
+            }
+        }
     }
 
     /// Smooth closed quadratic-curve spline passing cleanly around a hold's boundary points.
@@ -148,10 +234,26 @@ struct RouteBetaPayload: Codable, Equatable, Sendable {
     }
 }
 
+extension UIImage {
+    /// Renders the image into an upright `.up` bitmap whenever EXIF orientation isn't `.up`.
+    /// Prevents 90° coordinate mismatches between SwiftUI display and raw `CGImage` pixel buffers.
+    func normalizedUpImage() -> UIImage {
+        if imageOrientation == .up, cgImage != nil { return self }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { _ in
+            draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+}
+
 /// Auto-crops a zoomed square close-up of a hold directly from the full-res wall UIImage.
 enum HoldCropper {
     static func cropCloseUp(from wallImage: UIImage, hold: ScannedHold, paddingFactor: CGFloat = 2.0) -> UIImage? {
-        guard let cg = wallImage.cgImage else { return nil }
+        let upright = wallImage.normalizedUpImage()
+        guard let cg = upright.cgImage else { return nil }
         let nw = CGFloat(cg.width)
         let nh = CGFloat(cg.height)
         let cropSize = max(
@@ -167,7 +269,7 @@ enum HoldCropper {
             height: min(cropSize, nh)
         ).integral
         guard rect.width > 0, rect.height > 0, let cropped = cg.cropping(to: rect) else { return nil }
-        return UIImage(cgImage: cropped, scale: wallImage.scale, orientation: wallImage.imageOrientation)
+        return UIImage(cgImage: cropped, scale: upright.scale, orientation: .up)
     }
 
     /// Crops and persists a hold close-up to Documents/hold_crops/, returning its file name.

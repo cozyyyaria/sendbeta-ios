@@ -65,6 +65,7 @@ struct GymsMapView: View {
     @Environment(\.modelContext) private var ctx
     @Query(sort: \Gym.sortOrder) private var gyms: [Gym]
     @Query private var profiles: [ClimberProfile]
+    @Query private var memberships: [GymMembership]
     @State private var position: MapCameraPosition = .automatic
     @State private var camera: MapCamera?
     @State private var visibleRegion: MKCoordinateRegion?
@@ -292,8 +293,17 @@ struct GymsMapView: View {
     }
 
     private func savedCard(_ gym: Gym) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Eyebrow(isClosest(gym.location) ? "Closest gym to you" : "Selected gym")
+        let joined = memberships.contains { $0.gymName.caseInsensitiveCompare(gym.name) == .orderedSame }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Eyebrow(isClosest(gym.location) ? "Closest gym to you" : "Selected gym")
+                Spacer()
+                if joined {
+                    Text("MEMBER ✓")
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(Color.sbGreen)
+                }
+            }
             Text(gym.name).font(.title3.weight(.heavy)).foregroundStyle(Color.ink)
             Text(gym.address).font(.subheadline).foregroundStyle(Color.muted)
             Text(gym.dayPass.isEmpty ? gym.types : "\(gym.types)  ·  \(gym.dayPass) day pass")
@@ -308,10 +318,17 @@ struct GymsMapView: View {
                 }
                 Spacer()
             }
-            Button { openDirections(name: gym.name, coordinate: gym.coordinate) } label: {
-                Label("Get directions", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+            HStack(spacing: 8) {
+                NavigationLink(value: AppRoute.gymHome(gym)) {
+                    Label("Open Gym Home", systemImage: "building.2.fill")
+                }
+                .buttonStyle(PrimaryButtonStyle(compact: true))
+
+                Button { openDirections(name: gym.name, coordinate: gym.coordinate) } label: {
+                    Label("Directions", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                }
+                .buttonStyle(DarkButtonStyle(compact: true))
             }
-            .buttonStyle(DarkButtonStyle(compact: true))
         }
         .card()
     }

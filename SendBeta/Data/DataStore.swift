@@ -321,6 +321,9 @@ struct RouteSnapshot {
     let photoFileName: String?
     let photoMarks: String?
     let betaSequenceJSON: String?
+    let isCustomGymClimb: Bool
+    let setterHandle: String
+    let setterName: String
     let attempts: [AttemptSnapshot]
 
     @MainActor
@@ -328,13 +331,15 @@ struct RouteSnapshot {
         name = r.name; grade = r.grade; tags = r.tags; rating = r.rating; notes = r.notes
         createdAt = r.createdAt; photoFileName = r.photoFileName; photoMarks = r.photoMarks
         betaSequenceJSON = r.betaSequenceJSON
+        isCustomGymClimb = r.isCustomGymClimb; setterHandle = r.setterHandle; setterName = r.setterName
         attempts = r.attempts.map(AttemptSnapshot.init)
     }
 
     @MainActor
     func restore(gym: Gym?, in ctx: ModelContext) {
         let r = Route(name: name, gym: nil, grade: grade, tags: tags, rating: rating, notes: notes,
-                      createdAt: createdAt, betaSequenceJSON: betaSequenceJSON)
+                      createdAt: createdAt, betaSequenceJSON: betaSequenceJSON,
+                      isCustomGymClimb: isCustomGymClimb, setterHandle: setterHandle, setterName: setterName)
         ctx.insert(r)
         if let gym, !gym.isDeleted { r.gym = gym }
         r.photoFileName = photoFileName

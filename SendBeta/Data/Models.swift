@@ -6,9 +6,9 @@ import SwiftData
 // Files (videos, route photos, hold close-ups) are stored by file name only, because the app's
 // container path on iOS changes between installs and updates.
 
-typealias Gym = SendBetaSchemaV2.Gym
-typealias Route = SendBetaSchemaV2.Route
-typealias Attempt = SendBetaSchemaV2.Attempt
+typealias Gym = SendBetaSchemaV3.Gym
+typealias Route = SendBetaSchemaV3.Route
+typealias Attempt = SendBetaSchemaV3.Attempt
 
 // MARK: - Frozen V1 Schema
 
@@ -297,17 +297,221 @@ enum SendBetaSchemaV2: VersionedSchema {
     }
 }
 
+// MARK: - Current V3 Schema (Per-Gym Home, Memberships, Blackboard, Competitions & Custom Climbs)
+
+enum SendBetaSchemaV3: VersionedSchema {
+    static let versionIdentifier = Schema.Version(3, 0, 0)
+    static var models: [any PersistentModel.Type] {
+        [
+            Gym.self,
+            Route.self,
+            Attempt.self,
+            TrainingLog.self,
+            ClimberProfile.self,
+            GymMembership.self,
+            GymBlackboardPost.self,
+            GymCompetition.self,
+        ]
+    }
+
+    @Model
+    final class Gym {
+        var sortOrder: Int
+        var name: String
+        var chipLabel: String
+        var area: String
+        var address: String
+        var lat: Double
+        var lon: Double
+        var types: String
+        var dayPass: String
+        var weekdayOpen: Double
+        var weekdayClose: Double
+        var weekendOpen: Double
+        var weekendClose: Double
+        var dayOverrides: String
+        var phone: String = ""
+        var website: String = ""
+        var email: String = ""
+        var instagram: String = ""
+
+        @Relationship(deleteRule: .nullify, inverse: \SendBetaSchemaV3.Route.gym)
+        var routes: [SendBetaSchemaV3.Route] = []
+
+        init(sortOrder: Int, name: String, chipLabel: String, area: String, address: String,
+             lat: Double, lon: Double, types: String, dayPass: String,
+             weekdayOpen: Double, weekdayClose: Double, weekendOpen: Double, weekendClose: Double,
+             dayOverrides: String = "", phone: String = "", website: String = "", email: String = "", instagram: String = "") {
+            self.sortOrder = sortOrder
+            self.name = name
+            self.chipLabel = chipLabel
+            self.area = area
+            self.address = address
+            self.lat = lat
+            self.lon = lon
+            self.types = types
+            self.dayPass = dayPass
+            self.weekdayOpen = weekdayOpen
+            self.weekdayClose = weekdayClose
+            self.weekendOpen = weekendOpen
+            self.weekendClose = weekendClose
+            self.dayOverrides = dayOverrides
+            self.phone = phone
+            self.website = website
+            self.email = email
+            self.instagram = instagram
+        }
+
+        var label: String { "\(name) · \(area)" }
+
+        func hours(weekday: Int) -> (open: Double, close: Double) {
+            Gym.hours(weekday: weekday, overrides: dayOverrides,
+                      weekdayHours: (weekdayOpen, weekdayClose), weekendHours: (weekendOpen, weekendClose))
+        }
+
+        static func hours(weekday: Int, overrides: String,
+                          weekdayHours: (Double, Double), weekendHours: (Double, Double)) -> (open: Double, close: Double) {
+            for entry in overrides.split(separator: ";") where !entry.isEmpty {
+                let parts = entry.split(separator: ":")
+                guard parts.count == 2, Int(parts[0].trimmingCharacters(in: .whitespaces)) == weekday else { continue }
+                let range = parts[1].split(separator: "-").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+                if range.count == 2 { return (range[0], range[1]) }
+            }
+            let hours = (weekday == 1 || weekday == 7) ? weekendHours : weekdayHours
+            return (hours.0, hours.1)
+        }
+    }
+
+    @Model
+    final class Route {
+        var name: String
+        var gym: SendBetaSchemaV3.Gym?
+        var grade: String
+        var tags: String
+        var rating: Int
+        var notes: String
+        var createdAt: Date
+        var photoFileName: String?
+        var photoMarks: String?
+        var betaSequenceJSON: String?
+        var isCustomGymClimb: Bool = false
+        var setterHandle: String = ""
+        var setterName: String = ""
+
+        @Relationship(deleteRule: .cascade, inverse: \SendBetaSchemaV3.Attempt.route)
+        var attempts: [SendBetaSchemaV3.Attempt] = []
+
+        init(name: String, gym: SendBetaSchemaV3.Gym?, grade: String, tags: String, rating: Int, notes: String,
+             createdAt: Date = .now, betaSequenceJSON: String? = nil,
+             isCustomGymClimb: Bool = false, setterHandle: String = "", setterName: String = "") {
+            self.name = name
+            self.gym = gym
+            self.grade = grade
+            self.tags = tags
+            self.rating = rating
+            self.notes = notes
+            self.createdAt = createdAt
+            self.betaSequenceJSON = betaSequenceJSON
+            self.isCustomGymClimb = isCustomGymClimb
+            self.setterHandle = setterHandle
+            self.setterName = setterName
+        }
+
+        var gymLabel: String { gym?.label ?? "Other gym" }
+        var color: String { Route.colorForGrade(grade) }
+        var tagList: [String] {
+            tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        var gradeNumber: Int { Route.gradeNumber(grade) }
+        var isSent: Bool { attempts.contains { $0.sent } }
+        var sortedAttempts: [SendBetaSchemaV3.Attempt] { attempts.sorted { $0.createdAt > $1.createdAt } }
+        static func gradeNumber(_ grade: String) -> Int { Grades.bucket(grade) }
+        static func colorForGrade(_ grade: String) -> String {
+            switch gradeNumber(grade) {
+            case 0...3: return "violet"
+            case 4: return "lime"
+            case 5: return "coral"
+            default: return "blue"
+            }
+        }
+    }
+
+    @Model
+    final class Attempt {
+        var route: SendBetaSchemaV3.Route?
+        var sent: Bool
+        var note: String
+        var durationMs: Int
+        var videoFileName: String?
+        var source: String
+        var createdAt: Date
+        var annotations: String?
+        var highPoint: Double?
+        var fallTimeMs: Int?
+        var hipPath: String?
+        var moveLinks: String?
+        var fellAtMove: Int?
+        var isFlash: Bool = false
+        var outcome: String?
+
+        init(sent: Bool, note: String, durationMs: Int, videoFileName: String?, source: String,
+             createdAt: Date = .now, annotations: String? = nil,
+             fellAtMove: Int? = nil, isFlash: Bool = false, outcome: String? = nil) {
+            self.sent = sent
+            self.note = note
+            self.durationMs = durationMs
+            self.videoFileName = videoFileName
+            self.source = source
+            self.createdAt = createdAt
+            self.annotations = annotations
+            self.fellAtMove = fellAtMove
+            self.isFlash = isFlash
+            self.outcome = outcome ?? (isFlash ? "flash" : (sent ? "send" : "attempt"))
+        }
+    }
+}
+
+// MARK: - Current V4 Schema (Comp Team, Assignments, Mock Comps, Dues, Calendar, Waivers & Read Receipts)
+
+enum SendBetaSchemaV4: VersionedSchema {
+    static let versionIdentifier = Schema.Version(4, 0, 0)
+    static var models: [any PersistentModel.Type] {
+        [
+            SendBetaSchemaV3.Gym.self,
+            SendBetaSchemaV3.Route.self,
+            SendBetaSchemaV3.Attempt.self,
+            TrainingLog.self,
+            ClimberProfile.self,
+            GymMembership.self,
+            GymBlackboardPost.self,
+            GymCompetition.self,
+            TeamAthlete.self,
+            TrainingAssignment.self,
+            MockCompEvent.self,
+            TeamCalendarEvent.self,
+            TeamRegistrationRequest.self,
+            TeamNewsItem.self,
+        ]
+    }
+}
+
 // MARK: - Migration Plan
 
 enum SendBetaMigrationPlan: SchemaMigrationPlan {
-    static var schemas: [any VersionedSchema.Type] { [SendBetaSchemaV1.self, SendBetaSchemaV2.self] }
+    static var schemas: [any VersionedSchema.Type] {
+        [SendBetaSchemaV1.self, SendBetaSchemaV2.self, SendBetaSchemaV3.self, SendBetaSchemaV4.self]
+    }
     static var stages: [MigrationStage] {
-        [.lightweight(fromVersion: SendBetaSchemaV1.self, toVersion: SendBetaSchemaV2.self)]
+        [
+            .lightweight(fromVersion: SendBetaSchemaV1.self, toVersion: SendBetaSchemaV2.self),
+            .lightweight(fromVersion: SendBetaSchemaV2.self, toVersion: SendBetaSchemaV3.self),
+            .lightweight(fromVersion: SendBetaSchemaV3.self, toVersion: SendBetaSchemaV4.self),
+        ]
     }
 }
 
 enum SendBetaStore {
-    static var schema: Schema { Schema(versionedSchema: SendBetaSchemaV2.self) }
+    static var schema: Schema { Schema(versionedSchema: SendBetaSchemaV4.self) }
 
     /// The app's container. Throws (it never deletes) if the store can't be opened or migrated.
     static func makeContainer(inMemory: Bool = false) throws -> ModelContainer {

@@ -17,7 +17,8 @@ struct CaptureQualityReport: Equatable, Sendable {
 enum WallImageQualityChecker {
     /// Computes variance of the Laplacian (blur check) + highlight glare % on a downscaled grayscale buffer.
     static func analyze(_ image: UIImage) -> CaptureQualityReport {
-        guard let cg = image.cgImage else {
+        let upright = image.normalizedUpImage()
+        guard let cg = upright.cgImage else {
             return CaptureQualityReport(
                 sharpnessScore: 0, glarePercent: 0, darkPercent: 0,
                 isCrisp: false, isBalanced: false, message: "Could not read image."
@@ -120,8 +121,9 @@ enum OnDeviceHoldDetector {
     }
 
     static func detectHolds(in image: UIImage, minConfidence: Float = 0.30) -> [ScannedHold]? {
+        let upright = image.normalizedUpImage()
         guard let url = bundledModelURL,
-              let cg = image.cgImage,
+              let cg = upright.cgImage,
               let mlModel = try? MLModel(contentsOf: url),
               let vnModel = try? VNCoreMLModel(for: mlModel) else {
             return nil
@@ -129,27 +131,22 @@ enum OnDeviceHoldDetector {
 
         var detected: [ScannedHold] = []
         let request = VNCoreMLRequest(model: vnModel) { req, _ in
-            guard let observations = req.results as? [VNRecognizedObjectObservation] else { return }
-            detected = observations.enumerated().compactMap { idx, obs in
-                guard let top = obs.labels.first, top.confidence >= minConfidence else { return nil }
-                // Vision boundingBox origin is bottom-left; flip y to SwiftUI top-left normalized coords
-                let box = obs.boundingBox
-                let cx = Double(box.midX)
-                let cy = Double(1.0 - box.midY)
-                return ScannedHold(
-                    id: "ml-\(idx)",
-                    x: cx,
-                    y: cy,
-                    w: Double(box.width),
-                    h: Double(box.height),
-                    colorName: "Hold",
-                    colorHex: 0xD9FF52,
-                    holdType: top.identifier.capitalized,
-                    confidence: Double(top.confidence),
-                    isStartCandidate: cy > 0.72,
-                    isManual: false,
-                    inActiveRoute: true
-                )
+            if let observations = req.results as? [VNRecognizedObjectObservation], !observations.isEmpty {
+                detected = observations.enumerated().compactMap { idx, obs in
+                    guard let top = obs.labels.first, top.confidence >= minConfidence else { return nil }
+                    // Vision boundingBox origin is bottom-left; flip y to SwiftUI top-left normalized coords
+                    let box = obs.boundingBox
+                    let cx = Double(box.midX)
+                    let cy = Double(1.0 - box.midY)
+                    // Refine box into an exact contour using our local single-hold contour tracer
+                    var hold = AutoWallDetector.segmentSingleHold(in: upright, at: NormPoint(x: cx, y: cy))
+                    hold.id = "ml-\(idx)"
+                    hold.holdType = top.identifier.capitalized
+                    hold.confidence = Double(top.confidence)
+                    hold.isStartCandidate = cy > 0.72
+                    hold.isManual = false
+                    return hold
+                }
             }
         }
         request.imageCropAndScaleOption = .scaleFill
@@ -197,7 +194,8 @@ enum HoldColorClusterer {
         cmPerNormUnit: Double? = nil,
         deltaEThreshold: Double = 24.0
     ) -> ([ScannedHold], [CandidateCluster]) {
-        guard !holds.isEmpty, let cg = image.cgImage else { return (holds, []) }
+        let upright = image.normalizedUpImage()
+        guard !holds.isEmpty, let cg = upright.cgImage else { return (holds, []) }
         let width = cg.width, height = cg.height
         let bytesPerRow = width * 4
         var rgba = [UInt8](repeating: 0, count: height * bytesPerRow)
@@ -994,9 +992,10 @@ struct WallScannerView: View {
     }
 
     private func toggleHold(near pt: NormPoint) {
+        let unitRect = CGRect(x: 0, y: 0, width: 1000, height: 1000)
+        let screenPt = CGPoint(x: pt.x * 1000, y: pt.y * 1000)
         guard let idx = holds.lastIndex(where: { hold in
-            let hitR = max(0.032, max(hold.w, hold.h) * 0.65)
-            return hypot(hold.x - pt.x, hold.y - pt.y) <= hitR
+            hold.contains(screenPoint: screenPt, in: unitRect, fallbackRadius: 32)
         }) else { return }
         holds[idx].inActiveRoute.toggle()
         if !holds[idx].inActiveRoute {
@@ -1119,16 +1118,22 @@ struct WallScannerView: View {
         switch tool {
         case .addHold:
             pushUndoSnapshot()
-            holds.append(ScannedHold(
-                id: "manual-\(UUID().uuidString.prefix(6))",
-                x: pt.x, y: pt.y, w: 0.055, h: 0.055,
-                colorName: "Custom", colorHex: 0xD9FF52,
-                holdType: "Crimp", confidence: 1.0,
-                isManual: true, inActiveRoute: true
-            ))
+            let added: ScannedHold
+            if let wallImage {
+                added = AutoWallDetector.segmentSingleHold(in: wallImage, at: pt, role: .hand)
+            } else {
+                added = ScannedHold(
+                    id: "manual-\(UUID().uuidString.prefix(6))",
+                    x: pt.x, y: pt.y, w: 0.055, h: 0.055,
+                    colorName: "Custom", colorHex: 0xD9FF52,
+                    holdType: "Crimp", confidence: 1.0,
+                    isManual: true, inActiveRoute: true
+                )
+            }
+            holds.append(added)
             recluster()
             if targetRoute == nil { grade = spatialSummary.estimatedGrade }
-            Toast.show("Hold added")
+            Toast.show(added.contour != nil ? "Hold outlined ✓" : "Hold added")
         case .erase:
             beginEraseSwipe()
             eraseHolds(near: pt)

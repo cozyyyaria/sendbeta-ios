@@ -85,6 +85,7 @@ extension Gym {
                   area: found.area.isEmpty ? "Nearby" : found.area, address: found.address,
                   lat: found.coordinate.latitude, lon: found.coordinate.longitude,
                   types: "Climbing gym", dayPass: "",
-                  weekdayOpen: 0, weekdayClose: 0, weekendOpen: 0, weekendClose: 0)
+                  weekdayOpen: 0, weekdayClose: 0, weekendOpen: 0, weekendClose: 0,
+                  phone: found.phone ?? "", website: found.url?.absoluteString ?? "")
     }
 }

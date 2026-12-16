@@ -5,7 +5,43 @@ import SwiftData
 struct HomeView: View {
     @Query(sort: \Attempt.createdAt, order: .reverse) private var attempts: [Attempt]
     @Query private var routes: [Route]
+    @Query(sort: \Gym.sortOrder) private var gyms: [Gym]
+    @Query private var profiles: [ClimberProfile]
+    @Query(sort: \GymMembership.joinedAt, order: .reverse) private var memberships: [GymMembership]
     @Environment(AppNavigation.self) private var nav
+    @State private var selectedHeatmapDay: ActivityDay?
+
+    private var activeProfile: ClimberProfile? { profiles.first }
+
+    private var displayName: String {
+        activeProfile?.displayName ?? "Ariana"
+    }
+
+    private var initials: String {
+        let parts = displayName.split(separator: " ")
+        if parts.count >= 2 { return "\(parts[0].prefix(1))\(parts[1].prefix(1))".uppercased() }
+        return String(displayName.prefix(2)).uppercased()
+    }
+
+    private var homeGym: Gym? {
+        if let homeName = memberships.first(where: \.isHomeGym)?.gymName ?? activeProfile?.homeGymName,
+           let match = gyms.first(where: { $0.name.caseInsensitiveCompare(homeName) == .orderedSame }) {
+            return match
+        }
+        return gyms.first
+    }
+
+    private var joinedGyms: [Gym] {
+        let names = Set(memberships.map { $0.gymName.lowercased() })
+        return gyms.filter { names.contains($0.name.lowercased()) }
+    }
+
+    private var profileStats: ClimberStatsReport {
+        ClimberStatsEngine.compute(
+            entries: ClimberStatsEngine.entries(from: routes),
+            joinedGyms: memberships.map(\.gymName)
+        )
+    }
 
     // Rotating placeholder backgrounds for attempts without a video
     private let placeholders: [LinearGradient] = [
@@ -34,7 +70,9 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 22) {
                 header
                 hero
+                gymHomeSection
                 stats
+                profilePreviewSection
                 sessionsSection
                 GradePyramidCard(pyramid: GradePyramid(routes: routes.map { (grade: $0.grade, sent: $0.isSent, tried: !$0.attempts.isEmpty) }))
                 recentSection
@@ -50,7 +88,7 @@ struct HomeView: View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 4) {
                 Eyebrow(Fmt.longDate(.now))
-                Text("Hello, Ariana")
+                Text("Hello, \(displayName)")
                     .font(.system(size: 30, weight: .heavy, design: .rounded))
                     .foregroundStyle(Color.ink)
                 Text("Ready for your next project?")
@@ -58,14 +96,116 @@ struct HomeView: View {
                     .foregroundStyle(Color.muted)
             }
             Spacer()
-            NavigationLink(value: AppRoute.about) {
-                Text("AC")
+            NavigationLink(value: AppRoute.profile(nil)) {
+                Text(initials)
                     .font(.headline.weight(.heavy))
                     .foregroundStyle(Color.ink)
                     .frame(width: 48, height: 48)
                     .background(Color.lime, in: Circle())
             }
-            .accessibilityLabel("About SendBeta")
+            .accessibilityLabel("My Climber Profile")
+        }
+    }
+
+    private var gymHomeSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Eyebrow("Your gym home")
+                    Text("Gym Hub").font(.title3.weight(.bold)).foregroundStyle(Color.ink)
+                }
+                Spacer()
+                Button("All gyms") { nav.tab = .gyms }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.ink)
+            }
+
+            if let homeGym {
+                NavigationLink(value: AppRoute.gymHome(homeGym)) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(homeGym.name)
+                                        .font(.headline.weight(.heavy))
+                                        .foregroundStyle(Color.ink)
+                                    Text("HOME")
+                                        .font(.system(size: 9, weight: .heavy))
+                                        .foregroundStyle(Color.ink)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.lime, in: Capsule())
+                                }
+                                Text("\(homeGym.area) · Blackboard, Custom Climbs, Leaderboard & Comps")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.muted)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color.muted)
+                        }
+
+                        HStack(spacing: 8) {
+                            Label("Blackboard", systemImage: "pin.fill")
+                            Label("Leaderboard", systemImage: "trophy.fill")
+                            Label("Comps", systemImage: "flag.checkered")
+                        }
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color.sbGreen)
+                    }
+                    .card()
+                }
+                .buttonStyle(.plain)
+            }
+
+            if joinedGyms.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(joinedGyms) { g in
+                            NavigationLink(value: AppRoute.gymHome(g)) {
+                                ChipLabel(text: g.chipLabel, selected: g.persistentModelID == homeGym?.persistentModelID, dot: .sbGreen)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var profilePreviewSection: some View {
+        let report = profileStats
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Eyebrow("Streaks & activity")
+                    Text("Profile Highlights").font(.title3.weight(.bold)).foregroundStyle(Color.ink)
+                }
+                Spacer()
+                NavigationLink("Full profile", value: AppRoute.profile(nil))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.sbGreen)
+            }
+            ActivityHeatmapCard(
+                weeks: report.heatmapWeeks,
+                activeDays: report.activeDaysLast16Weeks,
+                selectedDay: $selectedHeatmapDay
+            )
+            NavigationLink(value: AppRoute.profile(nil)) {
+                HStack {
+                    Label("\(report.currentWeekStreak)w streak · \(Int(report.flashRate.rounded()))% flash rate · Best \(report.hardestSent)",
+                          systemImage: "flame.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.ink)
+                    Spacer()
+                    Text("All stats →")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.sbGreen)
+                }
+                .card(padding: 12)
+            }
+            .buttonStyle(.plain)
         }
     }
 

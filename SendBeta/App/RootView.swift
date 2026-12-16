@@ -25,6 +25,8 @@ enum AppRoute: Hashable {
     case stats(StatKind)
     case wallScanner
     case wallScannerForRoute(Route)
+    case gymHome(Gym)
+    case profile(ClimberProfileSnapshot?)
     case about
 
     @MainActor @ViewBuilder
@@ -54,6 +56,10 @@ enum AppRoute: Hashable {
             WallScannerView()
         case .wallScannerForRoute(let route):
             WallScannerView(targetRoute: route)
+        case .gymHome(let gym):
+            GymHomeView(gym: gym)
+        case .profile(let snapshot):
+            ClimberProfileView(snapshot: snapshot)
         case .about:
             AboutView()
         }
