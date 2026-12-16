@@ -801,7 +801,7 @@ struct RoutePhotoEditorView: View {
             Spacer()
 
             Button {
-                if RoboflowHoldScanner.activeEngine.isRealAI {
+                if RoboflowHoldScanner.activeEngine.isRealAI && aiMaskCount == 0 {
                     Task { await runAIMaskPreCut(silentIfUnconfigured: false) }
                 } else {
                     showAISetupSheet = true
@@ -1474,15 +1474,23 @@ struct RoutePhotoEditorView: View {
             return
         }
 
-        // Merge pre-cut AI holds invisibly behind any already-active user holds (avoid duplicates on active holds)
-        let activeExisting = payload.holds.filter(\.inActiveRoute)
-        var merged = activeExisting
+        // Merge pre-cut AI holds invisibly behind any already-active holds; if an older rough wand hold
+        // overlaps a crisp new AI hold, upgrade its contour automatically so existing routes snap to AI precision!
+        var merged = payload.holds.filter(\.inActiveRoute)
         for aiHold in result.holds {
-            let overlapsActive = activeExisting.contains { active in
+            if let overlapIdx = merged.firstIndex(where: { active in
                 let d = hypot(active.x - aiHold.x, active.y - aiHold.y)
-                return d < min(max(active.w, active.h), max(aiHold.w, aiHold.h)) * 0.45
-            }
-            if !overlapsActive {
+                return d < min(max(active.w, active.h), max(aiHold.w, aiHold.h)) * 0.50
+            }) {
+                // Keep user's custom drawn/circled holds untouched, but upgrade old wand/auto holds to crisp AI contour
+                if !merged[overlapIdx].id.hasPrefix("draw-") && !merged[overlapIdx].id.hasPrefix("circle-") {
+                    merged[overlapIdx].contour = aiHold.contour
+                    merged[overlapIdx].x = aiHold.x
+                    merged[overlapIdx].y = aiHold.y
+                    merged[overlapIdx].w = aiHold.w
+                    merged[overlapIdx].h = aiHold.h
+                }
+            } else {
                 merged.append(aiHold)
             }
         }
@@ -1743,9 +1751,16 @@ private struct VisionAIQuickSetupSheet: View {
     var onConfiguredAndScan: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @AppStorage(RoboflowHoldScanner.apiKeyDefaultsKey) private var roboflowApiKey = RoboflowHoldScanner.defaultApiKey
     @AppStorage(RoboflowHoldScanner.modelIdDefaultsKey) private var roboflowModelId = RoboflowHoldScanner.defaultModelId
+    @AppStorage(RoboflowHoldScanner.confidenceDefaultsKey) private var roboflowConfidence = 40
     @AppStorage("scanWallEndpoint") private var scanWallEndpoint = ""
+    @State private var apiKeyDraft = ""
+    @State private var hasKeyInKeychain = !RoboflowHoldScanner.storedApiKey.isEmpty
+
+    private var canSaveAndScan: Bool {
+        let pendingKey = !apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasKeyInKeychain || pendingKey || RoboflowHoldScanner.activeEngine.isRealAI
+    }
 
     var body: some View {
         NavigationStack {
@@ -1755,25 +1770,56 @@ private struct VisionAIQuickSetupSheet: View {
                         Text("Crux-Style Invisible AI Hold Masks")
                             .font(.headline)
                             .foregroundStyle(Color.ink)
-                        Text("Connect a free Roboflow Universe climbing-holds Instance Segmentation model (over Wi-Fi), or bundle a free Core ML HoldDetector.mlpackage trained via Google Colab for 100% offline scanning.")
+                        Text("Paste your Roboflow API key below — it is saved encrypted in your iPhone's iOS Keychain (never stored in project files or code).")
                             .font(.caption)
                             .foregroundStyle(Color.muted)
                     }
                     .padding(.vertical, 4)
                 }
 
-                Section("Option 1 — Roboflow Cloud AI (Ready — Just Paste API Key)") {
+                Section("Option 1 — Roboflow Cloud AI (Encrypted in Keychain)") {
                     TextField("Model ID (pre-filled)", text: $roboflowModelId)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("Paste Roboflow API Key here", text: $roboflowApiKey)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Confidence Threshold")
+                                .font(.caption)
+                            Spacer()
+                            Text("\(roboflowConfidence)%")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(Color.muted)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(roboflowConfidence) },
+                                set: { roboflowConfidence = Int($0.rounded()) }
+                            ),
+                            in: 15...75,
+                            step: 5
+                        )
+                    }
+                    SecureField(hasKeyInKeychain ? "Saved in Keychain (paste to replace)" : "Paste Roboflow API Key here", text: $apiKeyDraft)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    if hasKeyInKeychain {
+                        HStack {
+                            Label("API key saved in iOS Keychain", systemImage: "lock.shield.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.sbGreen)
+                            Spacer()
+                            Button("Remove", role: .destructive) {
+                                RoboflowHoldScanner.saveApiKey("")
+                                hasKeyInKeychain = false
+                            }
+                            .font(.caption.weight(.bold))
+                        }
+                    }
                     Link(destination: URL(string: "https://app.roboflow.com/settings/api")!) {
                         Label("Open Roboflow API Key Page", systemImage: "arrow.up.right.square")
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text("Model ID is already pre-filled with ClimbTag's 1,900-photo climbing holds model (climbing-hold-detection-7uehq/11). Just tap the link above, copy your Private API Key, paste it here, and tap Save & Scan.")
+                    Text("Model ID is pre-filled with ClimbTag's latest climbing holds model (climbing-hold-detection-7uehq/22) at 40% confidence — matching Roboflow's Try This Model page. You can also paste any other version or Universe URL.")
                         .font(.caption2)
                         .foregroundStyle(Color.muted)
                 }
@@ -1806,11 +1852,17 @@ private struct VisionAIQuickSetupSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save & Scan") {
+                        let trimmed = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            RoboflowHoldScanner.saveApiKey(trimmed)
+                            hasKeyInKeychain = true
+                            apiKeyDraft = ""
+                        }
                         dismiss()
                         onConfiguredAndScan()
                     }
                     .fontWeight(.bold)
-                    .disabled(!RoboflowHoldScanner.activeEngine.isRealAI)
+                    .disabled(!canSaveAndScan)
                 }
             }
         }

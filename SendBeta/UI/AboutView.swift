@@ -4,8 +4,9 @@ import SwiftData
 struct AboutView: View {
     @Query private var routes: [Route]
     @AppStorage("scanWallEndpoint") private var scanWallEndpoint = ""
-    @AppStorage(RoboflowHoldScanner.apiKeyDefaultsKey) private var roboflowApiKey = RoboflowHoldScanner.defaultApiKey
     @AppStorage(RoboflowHoldScanner.modelIdDefaultsKey) private var roboflowModelId = RoboflowHoldScanner.defaultModelId
+    @State private var roboflowApiKeyDraft = ""
+    @State private var hasStoredRoboflowKey = false
     private let repoURL = URL(string: "https://github.com/cozyyyaria/SendBeta")!
     @State private var storageUsed: String = "…"
     @State private var exportedDatasetURL: URL?
@@ -89,24 +90,36 @@ struct AboutView: View {
                             .autocorrectionDisabled()
                             .padding(10)
                             .background(Color.paper, in: RoundedRectangle(cornerRadius: 10))
-                        SecureField("Roboflow API Key", text: $roboflowApiKey)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .padding(10)
-                            .background(Color.paper, in: RoundedRectangle(cornerRadius: 10))
-                        if !roboflowApiKey.isEmpty || !roboflowModelId.isEmpty {
-                            HStack {
-                                let cleanId = RoboflowHoldScanner.normalizeModelId(roboflowModelId)
-                                Label(
-                                    RoboflowHoldScanner.isConfigured ? "Ready: \(cleanId)" : "Enter both Model ID and API key",
-                                    systemImage: RoboflowHoldScanner.isConfigured ? "checkmark.circle.fill" : "exclamationmark.triangle"
-                                )
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(RoboflowHoldScanner.isConfigured ? Color.sbGreen : Color.coral)
-                                Spacer()
-                                Button("Clear") {
-                                    roboflowApiKey = ""
-                                    roboflowModelId = ""
+                        HStack(spacing: 8) {
+                            SecureField(hasStoredRoboflowKey ? "Saved securely in Keychain (paste to replace)" : "Paste Roboflow API Key", text: $roboflowApiKeyDraft)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .padding(10)
+                                .background(Color.paper, in: RoundedRectangle(cornerRadius: 10))
+                            Button("Save") {
+                                RoboflowHoldScanner.saveApiKey(roboflowApiKeyDraft)
+                                hasStoredRoboflowKey = !RoboflowHoldScanner.storedApiKey.isEmpty
+                                roboflowApiKeyDraft = ""
+                                Toast.show(hasStoredRoboflowKey ? "API key saved to iOS Keychain" : "API key cleared")
+                            }
+                            .buttonStyle(PrimaryButtonStyle(compact: true))
+                            .disabled(roboflowApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        HStack {
+                            let cleanId = RoboflowHoldScanner.normalizeModelId(roboflowModelId)
+                            Label(
+                                hasStoredRoboflowKey && !cleanId.isEmpty ? "Keychain Ready · \(cleanId)" : "Paste API key above (stored encrypted in Keychain)",
+                                systemImage: hasStoredRoboflowKey && !cleanId.isEmpty ? "lock.shield.fill" : "key.fill"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(hasStoredRoboflowKey && !cleanId.isEmpty ? Color.sbGreen : Color.muted)
+                            Spacer()
+                            if hasStoredRoboflowKey {
+                                Button("Remove Key") {
+                                    RoboflowHoldScanner.saveApiKey("")
+                                    hasStoredRoboflowKey = false
+                                    roboflowApiKeyDraft = ""
+                                    Toast.show("API key removed from Keychain")
                                 }
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(Color.danger)
@@ -192,6 +205,7 @@ struct AboutView: View {
         }
         .background(Color.paper)
         .task {
+            hasStoredRoboflowKey = !RoboflowHoldScanner.storedApiKey.isEmpty
             let bytes = await Task.detached { MediaFiles.storageUsedBytes() }.value
             storageUsed = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
         }

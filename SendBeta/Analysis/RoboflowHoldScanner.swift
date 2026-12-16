@@ -1,4 +1,5 @@
 import UIKit
+import Security
 
 /// Active neural network engine available for Crux-style whole-wall hold instance segmentation.
 enum AIVisionEngine: String, Equatable, Sendable {
@@ -16,24 +17,70 @@ enum RoboflowHoldScanner {
 
     static let apiKeyDefaultsKey = "roboflowApiKey"
     static let modelIdDefaultsKey = "roboflowModelId"
+    private static let keychainService = "io.github.cozyyyaria.sendbeta.vision"
+    private static let keychainAccount = "roboflow_api_key"
 
-    /// Verified live climbing-holds Instance Segmentation model (returns crisp hold polygons across the whole wall).
-    static let defaultModelId = "climbing-hold-detection-7uehq/1"
+    /// Latest high-accuracy ClimbTag climbing-holds Instance Segmentation model (matches Roboflow "Try This Model").
+    static let defaultModelId = "climbing-hold-detection-7uehq/22"
     static let exampleModelId = defaultModelId
-    /// Pre-configured Roboflow Serverless API key & workspace workflow provided by the user.
-    static let defaultApiKey = "uRJ8LxNRmvM3CKeTJcVG"
     static let defaultWorkflowPath = "ariana-cruz/general-segmentation-api"
+    static let confidenceDefaultsKey = "roboflowConfidencePercent"
 
+    static var storedConfidencePercent: Int {
+        let saved = UserDefaults.standard.integer(forKey: confidenceDefaultsKey)
+        return saved >= 10 && saved <= 95 ? saved : 40 // Matches Roboflow "Try This Model" default (40%)
+    }
+
+    /// Stores or clears the user's Roboflow API key securely in the iOS Keychain (encrypted on device, never in project files).
+    static func saveApiKey(_ rawKey: String) {
+        let clean = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Clear any legacy UserDefaults value so it never sits in plaintext preferences
+        UserDefaults.standard.removeObject(forKey: apiKeyDefaultsKey)
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+        ]
+        SecItemDelete(query as CFDictionary)
+        guard !clean.isEmpty, let data = clean.data(using: .utf8) else { return }
+
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    /// Reads the Roboflow API key from the encrypted iOS Keychain (or runtime `ROBOFLOW_API_KEY` env var).
     static var storedApiKey: String {
-        if let saved = UserDefaults.standard.string(forKey: apiKeyDefaultsKey) {
-            return saved.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+           let data = result as? Data,
+           let str = String(data: data, encoding: .utf8) {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
         }
-        return defaultApiKey
+        if let envKey = ProcessInfo.processInfo.environment["ROBOFLOW_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envKey.isEmpty {
+            return envKey
+        }
+        return ""
     }
 
     static var storedModelId: String {
         let saved = normalizeModelId(UserDefaults.standard.string(forKey: modelIdDefaultsKey) ?? "")
-        return saved.isEmpty ? defaultModelId : saved
+        // Auto-upgrade old default ClimbTag versions (/1, /5, /11) to the latest high-accuracy /22
+        if saved.isEmpty || saved == "climbing-hold-detection-7uehq/1" || saved == "climbing-hold-detection-7uehq/5" || saved == "climbing-hold-detection-7uehq/11" {
+            return defaultModelId
+        }
+        return saved
     }
 
     static var isConfigured: Bool {
@@ -80,51 +127,52 @@ enum RoboflowHoldScanner {
         return s
     }
 
-    /// Builds the Roboflow Instance Segmentation inference URL.
+    /// Builds the Roboflow Instance Segmentation inference URL (never embeds API keys in query strings).
     static func buildEndpointURL(
         modelId: String,
-        apiKey: String,
         host: String = "serverless.roboflow.com",
-        confidencePercent: Int = 25,
-        overlapPercent: Int = 45
+        confidencePercent: Int = 40,
+        overlapPercent: Int = 30
     ) -> URL? {
         let cleanModel = normalizeModelId(modelId)
-        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanModel.isEmpty, !cleanKey.isEmpty, cleanModel.contains("/") else { return nil }
+        guard !cleanModel.isEmpty, cleanModel.contains("/") else { return nil }
         var comps = URLComponents()
         comps.scheme = "https"
         comps.host = host
         comps.path = "/\(cleanModel)"
         comps.queryItems = [
-            URLQueryItem(name: "api_key", value: cleanKey),
             URLQueryItem(name: "confidence", value: "\(min(max(confidencePercent, 5), 95))"),
             URLQueryItem(name: "overlap", value: "\(min(max(overlapPercent, 10), 90))"),
         ]
         return comps.url
     }
 
-    /// Uploads a resized upright JPEG (`maxSide = 1024px`) to Roboflow Hosted Instance Segmentation
-    /// and returns crisp normalized `ScannedHold` polygon contours for every climbing hold on the wall.
+    /// Uploads a high-res upright JPEG (`maxSide = 1280px`) to Roboflow Hosted Instance Segmentation
+    /// using `Authorization: Bearer` header authentication (never query-string auth) and returns faithful
+    /// normalized `ScannedHold` polygon contours matching Roboflow's "Try This Model" preview.
     static func detectHolds(
         in image: UIImage,
         apiKey: String = storedApiKey,
         modelId: String = storedModelId,
-        confidencePercent: Int = 25
+        confidencePercent: Int = storedConfidencePercent
     ) async -> (holds: [ScannedHold], errorMessage: String?) {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else {
+            return ([], "Roboflow API key not set. Paste it in Wand -> AI Hold Scanner Setup (stored in iOS Keychain).")
+        }
         let upright = image.normalizedUpImage()
-        let resized = resizeForInference(upright, maxSide: 1024)
-        guard let jpegData = resized.jpegData(compressionQuality: 0.85) else {
+        let resized = resizeForInference(upright, maxSide: 1280)
+        guard let jpegData = resized.jpegData(compressionQuality: 0.90) else {
             return ([], "Could not encode wall photo for AI scan.")
         }
 
         // Try `serverless.roboflow.com` (Roboflow's current hosted inference host), then `outline.roboflow.com`
         let hosts = ["serverless.roboflow.com", "outline.roboflow.com"]
-        var lastError = "Invalid Roboflow Model ID (expected format: project-name/1)."
+        var lastError = "Invalid Roboflow Model ID (expected format: project-name/22)."
 
         for host in hosts {
             guard let url = buildEndpointURL(
                 modelId: modelId,
-                apiKey: apiKey,
                 host: host,
                 confidencePercent: confidencePercent
             ) else {
@@ -135,7 +183,7 @@ enum RoboflowHoldScanner {
             req.httpMethod = "POST"
             req.timeoutInterval = 25
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-            req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+            req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
             req.httpBody = jpegData.base64EncodedString().data(using: .utf8)
 
             do {
@@ -166,7 +214,7 @@ enum RoboflowHoldScanner {
         let wf = await detectViaWorkflow(
             jpegData: jpegData,
             imageSize: resized.size,
-            apiKey: apiKey,
+            apiKey: cleanKey,
             workflowPath: defaultWorkflowPath
         )
         if !wf.holds.isEmpty {
@@ -176,18 +224,19 @@ enum RoboflowHoldScanner {
     }
 
     /// Calls a Roboflow Serverless Workflow (`POST https://serverless.roboflow.com/infer/workflows/<workspace>/<workflow_id>`)
-    /// with `classes: "hold, volume"`, decoding both polygon `points` and COCO compressed `rle_mask` outputs.
+    /// with `Authorization: Bearer` header auth, decoding both polygon `points` and COCO compressed `rle_mask` outputs.
     static func detectViaWorkflow(
         jpegData: Data,
         imageSize: CGSize,
         apiKey: String,
         workflowPath: String = defaultWorkflowPath
     ) async -> (holds: [ScannedHold], errorMessage: String?) {
-        guard let url = URL(string: "https://serverless.roboflow.com/infer/workflows/\(workflowPath)") else {
-            return ([], "Invalid workflow URL")
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty,
+              let url = URL(string: "https://serverless.roboflow.com/infer/workflows/\(workflowPath)") else {
+            return ([], "Invalid workflow URL or API key")
         }
         let payload: [String: Any] = [
-            "api_key": apiKey,
             "inputs": [
                 "image": [
                     "type": "base64",
@@ -203,7 +252,7 @@ enum RoboflowHoldScanner {
         req.httpMethod = "POST"
         req.timeoutInterval = 30
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
         req.httpBody = body
 
         do {
@@ -294,25 +343,20 @@ enum RoboflowHoldScanner {
                     wNorm = min(max((maxX - minX) / imgW, 0.012), 1.0)
                     hNorm = min(max((maxY - minY) / imgH, 0.012), 1.0)
 
-                    // Simplify jagged pixel masks (Douglas-Peucker) -> Chaikin smooth -> uniform 2px rim pad
+                    // Preserve Roboflow's exact neural polygon shape (matches "Try This Model" preview 1:1):
+                    // Use ultra-light Douglas-Peucker only to drop collinear pixel stair-steps — NO Chaikin shrinking
+                    // and NO radial centroid expansion that warps concave holds, pyramids, or curved jugs!
                     var perimeter = 0.0
                     for i in 0..<cgPts.count {
                         let a = cgPts[i], b = cgPts[(i + 1) % cgPts.count]
                         perimeter += hypot(Double(b.x - a.x), Double(b.y - a.y))
                     }
-                    let eps = max(1.2, perimeter * 0.014)
+                    let eps = max(0.75, perimeter * 0.0045)
                     let simplified = AutoWallDetector.douglasPeuckerClosed(cgPts, epsilon: eps)
-                    let baseNorm = (simplified.count >= 3 ? simplified : cgPts).map {
+                    let kept = simplified.count >= 4 ? simplified : cgPts
+                    normContour = kept.map {
                         NormPoint(x: min(max(Double($0.x) / imgW, 0), 1), y: min(max(Double($0.y) / imgH, 0), 1))
                     }
-                    let smoothed = AutoWallDetector.chaikinSmoothClosed(baseNorm, iterations: 1)
-                    normContour = AutoWallDetector.expandContourUniformPixels(
-                        smoothed,
-                        centerPx: CGPoint(x: cxP, y: cyP),
-                        marginPx: 2.0,
-                        width: imgW,
-                        height: imgH
-                    )
                 }
             } else if let rle = pred["rle_mask"] as? [String: Any],
                       let sizeArr = rle["size"] as? [Int], sizeArr.count == 2,
@@ -336,14 +380,7 @@ enum RoboflowHoldScanner {
                     wNorm = min(max(Double(maxX - minX + 1) / Double(rleW), 0.012), 1.0)
                     hNorm = min(max(Double(maxY - minY + 1) / Double(rleH), 0.012), 1.0)
                     let rawC = AutoWallDetector.extractHoldContour(pixels: pixels, cxPx: cxP, cyPx: cyP, width: rleW, height: rleH)
-                    let smooth = AutoWallDetector.chaikinSmoothClosed(rawC, iterations: 1)
-                    normContour = AutoWallDetector.expandContourUniformPixels(
-                        smooth,
-                        centerPx: CGPoint(x: cxP, y: cyP),
-                        marginPx: 2.0,
-                        width: Double(rleW),
-                        height: Double(rleH)
-                    )
+                    normContour = rawC.count >= 3 ? rawC : nil
                 }
             }
 

@@ -371,10 +371,43 @@ final class V5VisionPipelineTests: XCTestCase {
             "climbing-holds-seg/1"
         )
 
-        let url = try XCTUnwrap(RoboflowHoldScanner.buildEndpointURL(modelId: "climbing-holds-seg/2", apiKey: "rf_test123"))
+        let url = try XCTUnwrap(RoboflowHoldScanner.buildEndpointURL(modelId: "climbing-hold-detection-7uehq/22"))
         XCTAssertEqual(url.host, "serverless.roboflow.com")
-        XCTAssertEqual(url.path, "/climbing-holds-seg/2")
-        XCTAssertTrue(url.query?.contains("api_key=rf_test123") == true)
+        XCTAssertEqual(url.path, "/climbing-hold-detection-7uehq/22")
+        // Security check: API key must NEVER appear in URL query string (header auth only)
+        XCTAssertFalse(url.absoluteString.contains("api_key"))
+
+        // Verify RoboflowService uses Authorization: Bearer header + x-www-form-urlencoded + Base64 JPEG body
+        let service = RoboflowService(modelId: "climbing-hold-detection-7uehq/22", apiKey: "rf_test_secret")
+        let req = try service.makeInferenceRequest(jpegData: Data([0xFF, 0xD8, 0xFF]))
+        XCTAssertEqual(req.httpMethod, "POST")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer rf_test_secret")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Content-Type"), "application/x-www-form-urlencoded")
+        XCTAssertFalse(req.url?.absoluteString.contains("rf_test_secret") == true)
+
+        // Verify Codable decoding of RoboflowInferenceResponse + pixel-to-displayed-frame polygon scaling
+        let codableJSON = """
+        {
+          "image": { "width": 1000, "height": 2000 },
+          "predictions": [{
+            "x": 500.0, "y": 1000.0, "width": 100.0, "height": 120.0,
+            "confidence": 0.94, "class": "hold",
+            "points": [{"x": 450.0, "y": 940.0}, {"x": 550.0, "y": 940.0}, {"x": 550.0, "y": 1060.0}]
+          }]
+        }
+        """
+        let decoded = try RoboflowService.decodeResponse(from: Data(codableJSON.utf8))
+        XCTAssertEqual(decoded.predictions.count, 1)
+        XCTAssertEqual(decoded.predictions[0].holdClass, "hold")
+        XCTAssertEqual(decoded.predictions[0].points?.count, 3)
+
+        // Aspect-fit scaling: 1000x2000 image inside 400x400 view -> displayed rect is (100, 0, 200, 400)
+        let displayRect = RoboflowService.displayedImageRect(for: CGSize(width: 1000, height: 2000), in: CGSize(width: 400, height: 400))
+        XCTAssertEqual(displayRect.minX, 100, accuracy: 0.5)
+        XCTAssertEqual(displayRect.width, 200, accuracy: 0.5)
+        let scaledPt = RoboflowService.scalePoint(RoboflowPoint(x: 500, y: 1000), fromImageSize: CGSize(width: 1000, height: 2000), toDisplayedRect: displayRect)
+        XCTAssertEqual(scaledPt.x, 200, accuracy: 0.5)
+        XCTAssertEqual(scaledPt.y, 200, accuracy: 0.5)
 
         // Realistic Roboflow Hosted Instance Segmentation JSON response with:
         // - 1 normal hold polygon (must be parsed as invisible pre-cut mask: inActiveRoute == false)
