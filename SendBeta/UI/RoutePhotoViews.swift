@@ -914,11 +914,37 @@ struct RoutePhotoEditorView: View {
     }
 
     private func magicWandAddHold(role: HoldRole, at point: NormPoint) {
-        var hold: ScannedHold
         if let image {
-            hold = AutoWallDetector.segmentSingleHold(in: image, at: point, role: role)
+            // Instant on-device outline first so tap feedback feels zero-latency, then refine with SAM 2 if server configured
+            var localHold = AutoWallDetector.segmentSingleHold(in: image, at: point, role: role)
+            var nextPayload = payload
+            let seqNum = autoNumberHolds ? nextSequenceNumber(in: nextPayload) : nil
+            localHold.sequenceNumber = seqNum
+            nextPayload.holds.append(localHold)
+            update(marks: marks, payload: nextPayload)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+            let endpoint = UserDefaults.standard.string(forKey: "scanWallEndpoint")
+            if AutoWallDetector.resolvedEndpointURL(base: endpoint, path: "/api/magic-wand") != nil {
+                let targetId = localHold.id
+                Task {
+                    let samHold = await AutoWallDetector.segmentSingleHoldAsync(
+                        in: image, at: point, role: role, remoteEndpoint: endpoint
+                    )
+                    if let idx = payload.holds.firstIndex(where: { $0.id == targetId }),
+                       let samContour = samHold.contour, samContour.count >= 3 {
+                        payload.holds[idx].contour = samContour
+                        payload.holds[idx].x = samHold.x
+                        payload.holds[idx].y = samHold.y
+                        payload.holds[idx].w = samHold.w
+                        payload.holds[idx].h = samHold.h
+                        payload.holds[idx].holdType = samHold.holdType
+                        changed = true
+                    }
+                }
+            }
         } else {
-            hold = ScannedHold(
+            var hold = ScannedHold(
                 id: "hold-\(UUID().uuidString.prefix(8))",
                 x: point.x, y: point.y, w: 0.055, h: 0.055,
                 colorName: "Route", colorHex: 0xD9FF52,
@@ -926,14 +952,12 @@ struct RoutePhotoEditorView: View {
                 confidence: 1.0, isStartCandidate: role == .start,
                 isManual: true, inActiveRoute: true, role: role
             )
+            var nextPayload = payload
+            if autoNumberHolds { hold.sequenceNumber = nextSequenceNumber(in: nextPayload) }
+            nextPayload.holds.append(hold)
+            update(marks: marks, payload: nextPayload)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
-        var nextPayload = payload
-        if autoNumberHolds {
-            hold.sequenceNumber = nextSequenceNumber(in: nextPayload)
-        }
-        nextPayload.holds.append(hold)
-        update(marks: marks, payload: nextPayload)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     private func addNewHoldWithStep(at point: NormPoint) {

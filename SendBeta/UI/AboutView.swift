@@ -3,10 +3,14 @@ import SwiftData
 
 struct AboutView: View {
     @Query private var routes: [Route]
+    @AppStorage("scanWallEndpoint") private var scanWallEndpoint = ""
     private let repoURL = URL(string: "https://github.com/cozyyyaria/SendBeta")!
     @State private var storageUsed: String = "…"
     @State private var exportedDatasetURL: URL?
     @State private var exportedDatasetSummary: String?
+    @State private var testingServer = false
+    @State private var serverHealthMessage: String?
+    @State private var serverHealthy = false
 
     var body: some View {
         ScrollView {
@@ -61,8 +65,54 @@ struct AboutView: View {
                 .card()
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Eyebrow("Hold detector training")
-                    Text("Export your verified route photos & hold polygons in YOLOv8-seg format to train a custom Core ML HoldSeg.mlpackage for your gym.")
+                    Eyebrow("Hold Vision AI (YOLO-Seg + SAM 2)")
+                    detailRow(
+                        "On-Device Core ML Model",
+                        OnDeviceHoldDetector.isModelBundled ? "HoldSeg.mlmodelc Ready ✓" : "Not bundled (using fallback)"
+                    )
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Vision Server URL (Optional — YOLOv11-Seg + SAM 2)")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.muted)
+                        TextField("http://192.168.1.10:8000", text: $scanWallEndpoint)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(10)
+                            .background(Color.paper, in: RoundedRectangle(cornerRadius: 10))
+                        HStack(spacing: 8) {
+                            Button {
+                                Task {
+                                    testingServer = true
+                                    let res = await AutoWallDetector.checkVisionServerHealth(endpoint: scanWallEndpoint)
+                                    serverHealthy = res.ok
+                                    serverHealthMessage = res.summary
+                                    testingServer = false
+                                }
+                            } label: {
+                                Label(testingServer ? "Checking…" : "Test Connection", systemImage: "antenna.radiowaves.left.and.right")
+                            }
+                            .buttonStyle(OutlineButtonStyle(compact: true))
+                            .disabled(testingServer || scanWallEndpoint.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                            if !scanWallEndpoint.isEmpty {
+                                Button("Clear") {
+                                    scanWallEndpoint = ""
+                                    serverHealthMessage = nil
+                                }
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color.danger)
+                            }
+                        }
+                        if let msg = serverHealthMessage {
+                            Text(msg)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(serverHealthy ? Color.sbGreen : Color.coral)
+                        }
+                    }
+                    Divider()
+                    Text("Export your verified route photos & hold polygons in YOLOv8-seg / YOLOv11-seg format to train a custom Core ML HoldSeg.mlpackage for your gym.")
                         .font(.caption)
                         .foregroundStyle(Color.muted)
                     if let url = exportedDatasetURL {

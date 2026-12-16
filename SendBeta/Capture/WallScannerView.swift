@@ -120,39 +120,13 @@ enum OnDeviceHoldDetector {
         return nil
     }
 
-    static func detectHolds(in image: UIImage, minConfidence: Float = 0.30) -> [ScannedHold]? {
-        let upright = image.normalizedUpImage()
-        guard let url = bundledModelURL,
-              let cg = upright.cgImage,
-              let mlModel = try? MLModel(contentsOf: url),
-              let vnModel = try? VNCoreMLModel(for: mlModel) else {
-            return nil
-        }
-
-        var detected: [ScannedHold] = []
-        let request = VNCoreMLRequest(model: vnModel) { req, _ in
-            if let observations = req.results as? [VNRecognizedObjectObservation], !observations.isEmpty {
-                detected = observations.enumerated().compactMap { idx, obs in
-                    guard let top = obs.labels.first, top.confidence >= minConfidence else { return nil }
-                    // Vision boundingBox origin is bottom-left; flip y to SwiftUI top-left normalized coords
-                    let box = obs.boundingBox
-                    let cx = Double(box.midX)
-                    let cy = Double(1.0 - box.midY)
-                    // Refine box into an exact contour using our local single-hold contour tracer
-                    var hold = AutoWallDetector.segmentSingleHold(in: upright, at: NormPoint(x: cx, y: cy))
-                    hold.id = "ml-\(idx)"
-                    hold.holdType = top.identifier.capitalized
-                    hold.confidence = Double(top.confidence)
-                    hold.isStartCandidate = cy > 0.72
-                    hold.isManual = false
-                    return hold
-                }
-            }
-        }
-        request.imageCropAndScaleOption = .scaleFill
-        let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
-        guard (try? handler.perform([request])) != nil else { return nil }
-        return detected
+    static func detectHolds(in image: UIImage, minConfidence: Float = 0.28) -> [ScannedHold]? {
+        guard let url = bundledModelURL else { return nil }
+        return YOLOSegDecoder.runSegmentation(
+            modelURL: url,
+            on: image,
+            confThreshold: Double(minConfidence)
+        )
     }
 }
 

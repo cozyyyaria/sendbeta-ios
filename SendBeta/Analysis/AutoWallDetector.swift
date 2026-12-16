@@ -43,10 +43,8 @@ enum AutoWallDetector {
             return finalize(rawHolds: mlHolds, image: upright, quality: quality, cmPerNormUnit: cmPerNormUnit, source: .coreML)
         }
 
-        // 2. Try configured remote `/api/scan-wall` backend
-        if let endpoint = remoteEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !endpoint.isEmpty,
-           let url = URL(string: endpoint),
+        // 2. Try configured remote `/api/scan-wall` backend (YOLOv11-Seg + OpenCV)
+        if let url = resolvedEndpointURL(base: remoteEndpoint, path: "/api/scan-wall"),
            let apiHolds = await detectViaAPI(image: upright, url: url),
            !apiHolds.isEmpty {
             return finalize(rawHolds: apiHolds, image: upright, quality: quality, cmPerNormUnit: cmPerNormUnit, source: .remoteAPI)
@@ -534,11 +532,168 @@ enum AutoWallDetector {
         )
     }
 
-    private static func detectViaAPI(image: UIImage, url: URL) async -> [ScannedHold]? {
-        guard let jpeg = image.jpegData(compressionQuality: 0.82) else { return nil }
+    /// SAM 2 Cloud + Offline Magic Wand: calls `POST /api/magic-wand` (Meta SAM 2) when a Vision server
+    /// is configured, and falls back immediately to our ~15ms on-device `segmentSingleHold` if offline.
+    static func segmentSingleHoldAsync(
+        in image: UIImage,
+        at tapPoint: NormPoint,
+        role: HoldRole = .hand,
+        remoteEndpoint: String? = UserDefaults.standard.string(forKey: "scanWallEndpoint")
+    ) async -> ScannedHold {
+        let upright = image.normalizedUpImage()
+        if let url = resolvedEndpointURL(base: remoteEndpoint, path: "/api/magic-wand"),
+           let remoteHold = await segmentSingleHoldViaAPI(image: upright, at: tapPoint, role: role, url: url) {
+            return remoteHold
+        }
+        return await Task.detached(priority: .userInitiated) {
+            segmentSingleHold(in: upright, at: tapPoint, role: role)
+        }.value
+    }
+
+    /// Resolves either a bare server base URL (`http://192.168.1.5:8000`) or a full `/api/scan-wall` URL
+    /// into the requested endpoint path (`/api/scan-wall`, `/api/magic-wand`, `/health`).
+    static func resolvedEndpointURL(base: String?, path: String) -> URL? {
+        guard let raw = base?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        var normalized = raw
+        if !normalized.hasPrefix("http://") && !normalized.hasPrefix("https://") {
+            normalized = "http://\(normalized)"
+        }
+        while normalized.hasSuffix("/") { normalized.removeLast() }
+        for suffix in ["/api/scan-wall", "/api/magic-wand", "/health"] {
+            if normalized.hasSuffix(suffix) {
+                normalized = String(normalized.dropLast(suffix.count))
+                break
+            }
+        }
+        return URL(string: normalized + path)
+    }
+
+    /// Pings `GET /health` on the configured Vision backend and returns a human-readable status string.
+    static func checkVisionServerHealth(endpoint: String) async -> (ok: Bool, summary: String) {
+        guard let url = resolvedEndpointURL(base: endpoint, path: "/health") else {
+            return (false, "Enter a valid server URL (e.g. http://192.168.1.10:8000)")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return (false, "Server responded with an error")
+            }
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let yolo = (json["yolo_model"] as? String) ?? "OpenCV fallback"
+                let sam = (json["sam_model"] as? String) ?? "GrabCut fallback"
+                let device = (json["device"] as? String) ?? "cpu"
+                return (true, "Connected (\(device)) · Scan: \(yolo) · Wand: \(sam)")
+            }
+            return (true, "Connected to Vision backend ✓")
+        } catch {
+            return (false, "Couldn't reach server: \(error.localizedDescription)")
+        }
+    }
+
+    /// Downscales upright photo to `maxSide` (default 1024px) for sub-second network upload while keeping original untouched.
+    static func resizedForInference(_ image: UIImage, maxSide: CGFloat = 1024) -> UIImage {
+        let upright = image.normalizedUpImage()
+        let longest = max(upright.size.width, upright.size.height)
+        guard longest > maxSide, longest > 0 else { return upright }
+        let ratio = maxSide / longest
+        let target = CGSize(width: (upright.size.width * ratio).rounded(), height: (upright.size.height * ratio).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            upright.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
+    /// Parses a single hold JSON dictionary from either `/api/scan-wall` or `/api/magic-wand`,
+    /// accepting contours in both `[[x, y]]` compact arrays and `[{"x": x, "y": y}]` objects.
+    static func parseRemoteHold(_ h: [String: Any], index: Int, defaultRole: HoldRole? = nil) -> ScannedHold {
+        let contour: [NormPoint]? = {
+            if let pairs = h["contour"] as? [[Double]] {
+                let pts = pairs.compactMap { pair -> NormPoint? in
+                    guard pair.count >= 2 else { return nil }
+                    return NormPoint(x: min(max(pair[0], 0), 1), y: min(max(pair[1], 0), 1))
+                }
+                return pts.count >= 3 ? pts : nil
+            }
+            if let objs = h["contour"] as? [[String: Double]] {
+                let pts = objs.compactMap { p -> NormPoint? in
+                    guard let px = p["x"], let py = p["y"] else { return nil }
+                    return NormPoint(x: min(max(px, 0), 1), y: min(max(py, 0), 1))
+                }
+                return pts.count >= 3 ? pts : nil
+            }
+            return nil
+        }()
+
+        let hex: UInt32 = {
+            if let n = h["colorHex"] as? Int { return UInt32(max(0, n)) }
+            if let s = h["colorHex"] as? String {
+                let clean = s.replacingOccurrences(of: "#", with: "")
+                if let parsed = UInt32(clean, radix: 16) { return parsed }
+            }
+            return 0xD9FF52
+        }()
+
+        let x = (h["x"] as? Double) ?? 0.5
+        let y = (h["y"] as? Double) ?? 0.5
+        let roleStr = h["role"] as? String
+        let role = roleStr.flatMap(HoldRole.init(rawValue:)) ?? defaultRole
+
+        return ScannedHold(
+            id: (h["id"] as? String) ?? "api-\(index)-\(UUID().uuidString.prefix(5))",
+            x: x,
+            y: y,
+            w: (h["w"] as? Double) ?? 0.06,
+            h: (h["h"] as? Double) ?? 0.06,
+            colorName: (h["colorName"] as? String) ?? "Hold",
+            colorHex: hex,
+            holdType: (h["holdType"] as? String) ?? "Jug",
+            confidence: (h["confidence"] as? Double) ?? 0.9,
+            isStartCandidate: (h["isStartCandidate"] as? Bool) ?? (role == .start || y > 0.72),
+            isManual: defaultRole != nil,
+            inActiveRoute: true,
+            contour: contour,
+            role: role
+        )
+    }
+
+    private static func segmentSingleHoldViaAPI(
+        image: UIImage,
+        at tapPoint: NormPoint,
+        role: HoldRole,
+        url: URL
+    ) async -> ScannedHold? {
+        let resized = resizedForInference(image, maxSide: 1024)
+        guard let jpeg = resized.jpegData(compressionQuality: 0.82) else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 12
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "imageBase64": jpeg.base64EncodedString(),
+            "tapX": tapPoint.x,
+            "tapY": tapPoint.y,
+            "role": role.rawValue,
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawHold = json["hold"] as? [String: Any] else {
+            return nil
+        }
+        return parseRemoteHold(rawHold, index: 0, defaultRole: role)
+    }
+
+    private static func detectViaAPI(image: UIImage, url: URL) async -> [ScannedHold]? {
+        let resized = resizedForInference(image, maxSide: 1024)
+        guard let jpeg = resized.jpegData(compressionQuality: 0.82) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 14
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
             "imageBase64": jpeg.base64EncodedString(),
@@ -546,30 +701,14 @@ enum AutoWallDetector {
             "wallAngle": "Vertical"
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawHolds = json["holds"] as? [[String: Any]] else {
             return nil
         }
         return rawHolds.enumerated().map { idx, h in
-            let contour: [NormPoint]? = (h["contour"] as? [[String: Double]])?.compactMap { p in
-                guard let px = p["x"], let py = p["y"] else { return nil }
-                return NormPoint(x: px, y: py)
-            }
-            return ScannedHold(
-                id: (h["id"] as? String) ?? "api-\(idx)",
-                x: (h["x"] as? Double) ?? 0.5,
-                y: (h["y"] as? Double) ?? 0.5,
-                w: (h["w"] as? Double) ?? 0.06,
-                h: (h["h"] as? Double) ?? 0.06,
-                colorName: (h["colorName"] as? String) ?? "Hold",
-                colorHex: 0xD9FF52,
-                holdType: (h["holdType"] as? String) ?? "Jug",
-                confidence: (h["confidence"] as? Double) ?? 0.9,
-                isStartCandidate: (h["isStartCandidate"] as? Bool) ?? false,
-                inActiveRoute: true,
-                contour: contour
-            )
+            parseRemoteHold(h, index: idx)
         }
     }
 
