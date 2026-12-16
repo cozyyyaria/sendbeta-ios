@@ -76,6 +76,7 @@ struct GymHomeView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 gymHeroCard
+                compTeamBanner
                 tabPicker
                 switch tab {
                 case .blackboard:
@@ -232,6 +233,34 @@ struct GymHomeView: View {
         let isOpen = time >= open && time < close
         let detail = isOpen ? "until \(Fmt.hour(close))" : (time < open ? "opens \(Fmt.hour(open))" : "opens tomorrow")
         return (isOpen, detail)
+    }
+
+    private var compTeamBanner: some View {
+        Button { pushed = .compTeam(gym) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "person.3.sequence.fill")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(Color.ink)
+                    .frame(width: 44, height: 44)
+                    .background(Color.lime, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Eyebrow("Coaches · Athletes · Parents")
+                    Text("Comp Team & Coach Hub")
+                        .font(.headline.weight(.heavy))
+                        .foregroundStyle(Color.ink)
+                    Text("Wall assignments, mock comps, dues, attendance & waivers")
+                        .font(.caption)
+                        .foregroundStyle(Color.muted)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.muted)
+            }
+            .card(padding: 13)
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Section Switcher

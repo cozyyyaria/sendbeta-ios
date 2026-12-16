@@ -137,7 +137,7 @@ final class V3FeaturesTests: XCTestCase {
         XCTAssertFalse(comps.isEmpty)
 
         // Verify comp scorecard scoring
-        let comp = try XCTUnwrap(comps.first)
+        let comp = try XCTUnwrap(comps.first { $0.title == "Winter Send Fest" })
         XCTAssertGreaterThan(comp.userScore, 0)
         var probs = comp.problems
         probs[0].outcome = .flash

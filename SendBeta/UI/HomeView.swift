@@ -157,6 +157,31 @@ struct HomeView: View {
                     .card()
                 }
                 .buttonStyle(.plain)
+
+                NavigationLink(value: AppRoute.compTeam(homeGym)) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "person.3.sequence.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(Color.ink)
+                            .frame(width: 34, height: 34)
+                            .background(Color.lime, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Comp Team & Coach Hub")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(Color.ink)
+                            Text("Assignments · Mock Comps · Dues · Attendance · Waivers")
+                                .font(.caption2)
+                                .foregroundStyle(Color.muted)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color.muted)
+                    }
+                    .card(padding: 12)
+                }
+                .buttonStyle(.plain)
             }
 
             if joinedGyms.count > 1 {

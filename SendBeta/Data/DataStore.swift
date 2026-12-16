@@ -55,6 +55,17 @@ enum DataStore {
         ctx.insert(attempt)
         attempt.route = route
         try? ctx.save()
+        if sent, let gymName = route.gym?.name {
+            let assignments = ((try? ctx.fetch(FetchDescriptor<TrainingAssignment>())) ?? [])
+                .filter { $0.gymName.caseInsensitiveCompare(gymName) == .orderedSame }
+            let handle = (try? ctx.fetch(FetchDescriptor<ClimberProfile>()))?.first?.handle ?? "cozyyyaria"
+            AssignmentSyncEngine.syncFromRoutes(
+                assignments: assignments,
+                routes: [route],
+                athleteHandle: handle,
+                in: ctx
+            )
+        }
         return attempt
     }
 
