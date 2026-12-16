@@ -17,16 +17,23 @@ enum RoboflowHoldScanner {
     static let apiKeyDefaultsKey = "roboflowApiKey"
     static let modelIdDefaultsKey = "roboflowModelId"
 
-    /// Default community-style placeholder shown in Settings UI.
-    static let exampleModelId = "climbing-holds-segmentation/1"
+    /// Verified live climbing-holds Instance Segmentation model (returns crisp hold polygons across the whole wall).
+    static let defaultModelId = "climbing-hold-detection-7uehq/1"
+    static let exampleModelId = defaultModelId
+    /// Pre-configured Roboflow Serverless API key & workspace workflow provided by the user.
+    static let defaultApiKey = "uRJ8LxNRmvM3CKeTJcVG"
+    static let defaultWorkflowPath = "ariana-cruz/general-segmentation-api"
 
     static var storedApiKey: String {
-        (UserDefaults.standard.string(forKey: apiKeyDefaultsKey) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let saved = UserDefaults.standard.string(forKey: apiKeyDefaultsKey) {
+            return saved.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return defaultApiKey
     }
 
     static var storedModelId: String {
-        normalizeModelId(UserDefaults.standard.string(forKey: modelIdDefaultsKey) ?? "")
+        let saved = normalizeModelId(UserDefaults.standard.string(forKey: modelIdDefaultsKey) ?? "")
+        return saved.isEmpty ? defaultModelId : saved
     }
 
     static var isConfigured: Bool {
@@ -77,7 +84,7 @@ enum RoboflowHoldScanner {
     static func buildEndpointURL(
         modelId: String,
         apiKey: String,
-        host: String = "outline.roboflow.com",
+        host: String = "serverless.roboflow.com",
         confidencePercent: Int = 25,
         overlapPercent: Int = 45
     ) -> URL? {
@@ -110,8 +117,8 @@ enum RoboflowHoldScanner {
             return ([], "Could not encode wall photo for AI scan.")
         }
 
-        // Try `outline.roboflow.com` (standard instance segmentation host), then `serverless.roboflow.com`
-        let hosts = ["outline.roboflow.com", "serverless.roboflow.com"]
+        // Try `serverless.roboflow.com` (Roboflow's current hosted inference host), then `outline.roboflow.com`
+        let hosts = ["serverless.roboflow.com", "outline.roboflow.com"]
         var lastError = "Invalid Roboflow Model ID (expected format: project-name/1)."
 
         for host in hosts {
@@ -126,8 +133,9 @@ enum RoboflowHoldScanner {
 
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
-            req.timeoutInterval = 20
+            req.timeoutInterval = 25
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
             req.httpBody = jpegData.base64EncodedString().data(using: .utf8)
 
             do {
@@ -138,7 +146,10 @@ enum RoboflowHoldScanner {
                             data: data,
                             fallbackImageSize: resized.size
                         )
-                        return (holds, holds.isEmpty ? "AI scan ran but found 0 holds — try lowering confidence or checking the model." : nil)
+                        if !holds.isEmpty {
+                            return (holds, nil)
+                        }
+                        lastError = "AI scan ran but found 0 holds — trying fallback."
                     } else if http.statusCode == 401 || http.statusCode == 403 {
                         return ([], "Roboflow API key rejected (HTTP \(http.statusCode)). Check your key in Settings.")
                     } else {
@@ -150,7 +161,77 @@ enum RoboflowHoldScanner {
                 lastError = "Network error: \(error.localizedDescription)"
             }
         }
-        return ([], lastError)
+
+        // Fallback: Roboflow Serverless Workflow (`ariana-cruz/general-segmentation-api`)
+        let wf = await detectViaWorkflow(
+            jpegData: jpegData,
+            imageSize: resized.size,
+            apiKey: apiKey,
+            workflowPath: defaultWorkflowPath
+        )
+        if !wf.holds.isEmpty {
+            return (wf.holds, nil)
+        }
+        return ([], wf.errorMessage ?? lastError)
+    }
+
+    /// Calls a Roboflow Serverless Workflow (`POST https://serverless.roboflow.com/infer/workflows/<workspace>/<workflow_id>`)
+    /// with `classes: "hold, volume"`, decoding both polygon `points` and COCO compressed `rle_mask` outputs.
+    static func detectViaWorkflow(
+        jpegData: Data,
+        imageSize: CGSize,
+        apiKey: String,
+        workflowPath: String = defaultWorkflowPath
+    ) async -> (holds: [ScannedHold], errorMessage: String?) {
+        guard let url = URL(string: "https://serverless.roboflow.com/infer/workflows/\(workflowPath)") else {
+            return ([], "Invalid workflow URL")
+        }
+        let payload: [String: Any] = [
+            "api_key": apiKey,
+            "inputs": [
+                "image": [
+                    "type": "base64",
+                    "value": jpegData.base64EncodedString()
+                ],
+                "classes": "hold, volume"
+            ]
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            return ([], "Could not encode workflow request")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 30
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        req.httpBody = body
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                return ([], "Workflow returned HTTP \(code)")
+            }
+            let holds = parseWorkflowResponse(data: data, fallbackImageSize: imageSize)
+            return (holds, holds.isEmpty ? "Workflow returned 0 holds" : nil)
+        } catch {
+            return ([], error.localizedDescription)
+        }
+    }
+
+    /// Parses Roboflow Serverless Workflow JSON (`outputs[0].predictions.predictions`) including COCO RLE masks.
+    static func parseWorkflowResponse(
+        data: Data,
+        fallbackImageSize: CGSize = CGSize(width: 1024, height: 1024)
+    ) -> [ScannedHold] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let outputs = root["outputs"] as? [[String: Any]],
+              let first = outputs.first,
+              let predContainer = first["predictions"] as? [String: Any],
+              let nestedData = try? JSONSerialization.data(withJSONObject: predContainer) else {
+            return []
+        }
+        return parseResponse(data: nestedData, fallbackImageSize: fallbackImageSize)
     }
 
     /// Parses Roboflow instance segmentation JSON (`predictions[].points` + bounding box fallback)
@@ -233,6 +314,37 @@ enum RoboflowHoldScanner {
                         height: imgH
                     )
                 }
+            } else if let rle = pred["rle_mask"] as? [String: Any],
+                      let sizeArr = rle["size"] as? [Int], sizeArr.count == 2,
+                      let countsStr = rle["counts"] as? String {
+                let rleH = sizeArr[0], rleW = sizeArr[1]
+                let pixels = decodeCocoRLEPixels(counts: countsStr, height: rleH, width: rleW)
+                if pixels.count >= 8 {
+                    var sumX = 0.0, sumY = 0.0
+                    var minX = Int.max, maxX = Int.min, minY = Int.max, maxY = Int.min
+                    for p in pixels {
+                        sumX += Double(p.x); sumY += Double(p.y)
+                        if p.x < minX { minX = p.x }
+                        if p.x > maxX { maxX = p.x }
+                        if p.y < minY { minY = p.y }
+                        if p.y > maxY { maxY = p.y }
+                    }
+                    let cxP = sumX / Double(pixels.count)
+                    let cyP = sumY / Double(pixels.count)
+                    xNorm = min(max(cxP / Double(rleW), 0), 1)
+                    yNorm = min(max(cyP / Double(rleH), 0), 1)
+                    wNorm = min(max(Double(maxX - minX + 1) / Double(rleW), 0.012), 1.0)
+                    hNorm = min(max(Double(maxY - minY + 1) / Double(rleH), 0.012), 1.0)
+                    let rawC = AutoWallDetector.extractHoldContour(pixels: pixels, cxPx: cxP, cyPx: cyP, width: rleW, height: rleH)
+                    let smooth = AutoWallDetector.chaikinSmoothClosed(rawC, iterations: 1)
+                    normContour = AutoWallDetector.expandContourUniformPixels(
+                        smooth,
+                        centerPx: CGPoint(x: cxP, y: cyP),
+                        marginPx: 2.0,
+                        width: Double(rleW),
+                        height: Double(rleH)
+                    )
+                }
             }
 
             // Skip oversized wall-panel / giant macro-volume boxes (> 32% span or > 7% wall area)
@@ -280,6 +392,55 @@ enum RoboflowHoldScanner {
             if !dup { deduped.append(h) }
         }
         return deduped
+    }
+
+    /// Decodes a COCO compressed LEB128 RLE mask string (`counts`, column-major `[H, W]`) into foreground `(x, y)` pixels.
+    static func decodeCocoRLEPixels(counts: String, height: Int, width: Int) -> [(x: Int, y: Int)] {
+        guard height > 0, width > 0 else { return [] }
+        let bytes = Array(counts.utf8)
+        var runs: [Int] = []
+        var i = 0
+        let n = bytes.count
+        while i < n {
+            var val = 0
+            var shift = 0
+            var more = true
+            var lastChunk = 0
+            while more && i < n {
+                let c = Int(bytes[i]) - 48
+                i += 1
+                val |= (c & 0x1F) << shift
+                more = (c & 0x20) != 0
+                lastChunk = c
+                shift += 5
+            }
+            if runs.count > 2 && (lastChunk & 0x10) != 0 {
+                val |= (-1 << shift)
+            }
+            if runs.count > 2 {
+                val += runs[runs.count - 2]
+            }
+            runs.append(max(val, 0))
+        }
+
+        let total = height * width
+        var pixels: [(x: Int, y: Int)] = []
+        var pos = 0
+        var isFg = false
+        for len in runs {
+            let end = min(pos + len, total)
+            if isFg {
+                for idx in pos..<end {
+                    let x = idx / height
+                    let y = idx - x * height
+                    pixels.append((x, y))
+                }
+            }
+            pos = end
+            isFg.toggle()
+            if pos >= total { break }
+        }
+        return pixels
     }
 
     private static func resizeForInference(_ image: UIImage, maxSide: CGFloat) -> UIImage {

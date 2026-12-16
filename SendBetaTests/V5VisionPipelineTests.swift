@@ -318,8 +318,8 @@ final class V5VisionPipelineTests: XCTestCase {
             ctx.cgContext.fillEllipse(in: CGRect(x: 255, y: 270, width: 40, height: 34))
         }
 
-        // 1. Scan whole photo for clean candidates
-        let candidates = await AutoWallDetector.detectWholeWallCandidates(in: wall, remoteEndpoint: nil)
+        // 1. Scan whole photo offline for clean candidates (don't hit live Roboflow cloud in unit tests)
+        let candidates = await AutoWallDetector.detectWholeWallCandidates(in: wall, remoteEndpoint: nil, allowCloudAI: false)
         XCTAssertGreaterThanOrEqual(candidates.count, 5)
         // Huge painted wall panel must NOT appear as an oversized hold
         XCTAssertTrue(candidates.allSatisfy { $0.hold.w <= 0.26 && $0.hold.h <= 0.26 })
@@ -372,7 +372,7 @@ final class V5VisionPipelineTests: XCTestCase {
         )
 
         let url = try XCTUnwrap(RoboflowHoldScanner.buildEndpointURL(modelId: "climbing-holds-seg/2", apiKey: "rf_test123"))
-        XCTAssertEqual(url.host, "outline.roboflow.com")
+        XCTAssertEqual(url.host, "serverless.roboflow.com")
         XCTAssertEqual(url.path, "/climbing-holds-seg/2")
         XCTAssertTrue(url.query?.contains("api_key=rf_test123") == true)
 
@@ -413,5 +413,33 @@ final class V5VisionPipelineTests: XCTestCase {
         XCTAssertEqual(h.x, 0.448, accuracy: 0.02)
         XCTAssertEqual(h.y, 0.502, accuracy: 0.02)
         XCTAssertGreaterThanOrEqual(h.contour?.count ?? 0, 5)
+
+        // Verify Roboflow Serverless Workflow JSON (`outputs[0].predictions`) + COCO RLE mask decoding
+        let workflowJSON = """
+        {
+          "outputs": [{
+            "predictions": {
+              "image": { "width": 778, "height": 1024 },
+              "predictions": [{
+                "detection_id": "wf-hold-1",
+                "x": 405.5, "y": 632.0, "width": 29.0, "height": 32.0,
+                "confidence": 0.836,
+                "class": "hold",
+                "rle_mask": {
+                  "size": [1024, 778],
+                  "counts": "ccW<5fo0<F6L2M4N1O1O00001O0000O101O000O2O0O2O1N1O2N2O1M3N2N2M4L^\\\\U;"
+                }
+              }]
+            }
+          }]
+        }
+        """
+        let wfHolds = RoboflowHoldScanner.parseWorkflowResponse(data: Data(workflowJSON.utf8))
+        XCTAssertEqual(wfHolds.count, 1)
+        let wh = try XCTUnwrap(wfHolds.first)
+        XCTAssertFalse(wh.inActiveRoute)
+        XCTAssertGreaterThanOrEqual(wh.contour?.count ?? 0, 4)
+        XCTAssertEqual(wh.x, 405.5 / 778.0, accuracy: 0.03)
+        XCTAssertEqual(wh.y, 632.0 / 1024.0, accuracy: 0.03)
     }
 }

@@ -4,8 +4,8 @@ import SwiftData
 struct AboutView: View {
     @Query private var routes: [Route]
     @AppStorage("scanWallEndpoint") private var scanWallEndpoint = ""
-    @AppStorage(RoboflowHoldScanner.apiKeyDefaultsKey) private var roboflowApiKey = ""
-    @AppStorage(RoboflowHoldScanner.modelIdDefaultsKey) private var roboflowModelId = ""
+    @AppStorage(RoboflowHoldScanner.apiKeyDefaultsKey) private var roboflowApiKey = RoboflowHoldScanner.defaultApiKey
+    @AppStorage(RoboflowHoldScanner.modelIdDefaultsKey) private var roboflowModelId = RoboflowHoldScanner.defaultModelId
     private let repoURL = URL(string: "https://github.com/cozyyyaria/SendBeta")!
     @State private var storageUsed: String = "…"
     @State private var exportedDatasetURL: URL?

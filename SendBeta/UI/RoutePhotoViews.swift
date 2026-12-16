@@ -1743,8 +1743,8 @@ private struct VisionAIQuickSetupSheet: View {
     var onConfiguredAndScan: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @AppStorage(RoboflowHoldScanner.apiKeyDefaultsKey) private var roboflowApiKey = ""
-    @AppStorage(RoboflowHoldScanner.modelIdDefaultsKey) private var roboflowModelId = ""
+    @AppStorage(RoboflowHoldScanner.apiKeyDefaultsKey) private var roboflowApiKey = RoboflowHoldScanner.defaultApiKey
+    @AppStorage(RoboflowHoldScanner.modelIdDefaultsKey) private var roboflowModelId = RoboflowHoldScanner.defaultModelId
     @AppStorage("scanWallEndpoint") private var scanWallEndpoint = ""
 
     var body: some View {
@@ -1762,14 +1762,18 @@ private struct VisionAIQuickSetupSheet: View {
                     .padding(.vertical, 4)
                 }
 
-                Section("Option 1 — Roboflow Cloud AI (Free Tier · 2 Min)") {
-                    TextField("Model ID (e.g. \(RoboflowHoldScanner.exampleModelId))", text: $roboflowModelId)
+                Section("Option 1 — Roboflow Cloud AI (Ready — Just Paste API Key)") {
+                    TextField("Model ID (pre-filled)", text: $roboflowModelId)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("Roboflow API Key", text: $roboflowApiKey)
+                    SecureField("Paste Roboflow API Key here", text: $roboflowApiKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Text("Tip: Search \"climbing holds instance segmentation\" on universe.roboflow.com, open any public model, and paste its Model ID (project-slug/version) + your free Roboflow API key.")
+                    Link(destination: URL(string: "https://app.roboflow.com/settings/api")!) {
+                        Label("Open Roboflow API Key Page", systemImage: "arrow.up.right.square")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Text("Model ID is already pre-filled with ClimbTag's 1,900-photo climbing holds model (climbing-hold-detection-7uehq/11). Just tap the link above, copy your Private API Key, paste it here, and tap Save & Scan.")
                         .font(.caption2)
                         .foregroundStyle(Color.muted)
                 }

@@ -1610,20 +1610,22 @@ enum AutoWallDetector {
     /// Priority: Bundled Core ML YOLO-Seg -> Roboflow Cloud AI -> Custom `/api/scan-wall` -> Enhanced offline candidate detector.
     static func detectWholeWallCandidates(
         in image: UIImage,
-        remoteEndpoint: String? = UserDefaults.standard.string(forKey: "scanWallEndpoint")
+        remoteEndpoint: String? = UserDefaults.standard.string(forKey: "scanWallEndpoint"),
+        allowCloudAI: Bool = true
     ) async -> [WallHoldCandidate] {
         let upright = image.normalizedUpImage()
         var rawHolds: [ScannedHold] = []
 
         if let mlHolds = OnDeviceHoldDetector.detectHolds(in: upright), !mlHolds.isEmpty {
             rawHolds = mlHolds
-        } else if RoboflowHoldScanner.isConfigured {
+        } else if allowCloudAI, RoboflowHoldScanner.isConfigured {
             let rf = await RoboflowHoldScanner.detectHolds(in: upright)
             if !rf.holds.isEmpty { rawHolds = rf.holds }
         }
 
         if rawHolds.isEmpty {
-            if let url = resolvedEndpointURL(base: remoteEndpoint, path: "/api/scan-wall"),
+            if allowCloudAI,
+               let url = resolvedEndpointURL(base: remoteEndpoint, path: "/api/scan-wall"),
                let apiHolds = await detectViaAPI(image: upright, url: url),
                !apiHolds.isEmpty {
                 rawHolds = apiHolds
