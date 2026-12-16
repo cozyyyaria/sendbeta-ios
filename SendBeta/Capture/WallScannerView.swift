@@ -107,7 +107,7 @@ struct CandidateCluster: Identifiable, Equatable, Sendable {
 /// Optional on-device Core ML hold detector (e.g. a bundled YOLOv8n-seg `.mlpackage` compiled to `.mlmodelc`).
 /// Automatically runs when `HoldSeg.mlmodelc` or `YOLOv8HoldSeg.mlmodelc` is added to the app bundle.
 enum OnDeviceHoldDetector {
-    private static let modelNames = ["HoldSeg", "YOLOv8HoldSeg", "ClimbTagYOLO"]
+    private static let modelNames = ["HoldDetector", "HoldSeg", "YOLOv11HoldSeg", "YOLOv8HoldSeg", "ClimbTagYOLO"]
 
     static var isModelBundled: Bool { bundledModelURL != nil }
 

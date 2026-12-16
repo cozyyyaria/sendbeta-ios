@@ -355,4 +355,63 @@ final class V5VisionPipelineTests: XCTestCase {
         )
         XCTAssertTrue(matchedWholeWall.contains { hypot($0.x - 433.0 / Double(W), $0.y - 96.0 / Double(H)) < 0.06 })
     }
+
+    func testRoboflowModelIdNormalizationAndInstanceSegmentationPolygonParsing() throws {
+        // Model ID normalization accepts raw slugs, full Roboflow Universe URLs, and outline URLs
+        XCTAssertEqual(
+            RoboflowHoldScanner.normalizeModelId("climbing-holds-seg/2"),
+            "climbing-holds-seg/2"
+        )
+        XCTAssertEqual(
+            RoboflowHoldScanner.normalizeModelId("https://universe.roboflow.com/gymteam/climbing-holds-seg/model/3"),
+            "climbing-holds-seg/3"
+        )
+        XCTAssertEqual(
+            RoboflowHoldScanner.normalizeModelId("https://outline.roboflow.com/climbing-holds-seg/1?api_key=abc"),
+            "climbing-holds-seg/1"
+        )
+
+        let url = try XCTUnwrap(RoboflowHoldScanner.buildEndpointURL(modelId: "climbing-holds-seg/2", apiKey: "rf_test123"))
+        XCTAssertEqual(url.host, "outline.roboflow.com")
+        XCTAssertEqual(url.path, "/climbing-holds-seg/2")
+        XCTAssertTrue(url.query?.contains("api_key=rf_test123") == true)
+
+        // Realistic Roboflow Hosted Instance Segmentation JSON response with:
+        // - 1 normal hold polygon (must be parsed as invisible pre-cut mask: inActiveRoute == false)
+        // - 1 giant wall-face volume (> 35% of wall) that must be filtered out
+        let jsonString = """
+        {
+          "image": { "width": 1000, "height": 1200 },
+          "predictions": [
+            {
+              "detection_id": "pred-yellow-1",
+              "x": 450, "y": 600, "width": 80, "height": 90,
+              "confidence": 0.93,
+              "class": "hold",
+              "points": [
+                {"x": 410, "y": 560}, {"x": 485, "y": 555}, {"x": 495, "y": 635},
+                {"x": 445, "y": 648}, {"x": 405, "y": 615}
+              ]
+            },
+            {
+              "detection_id": "pred-giant-wall",
+              "x": 200, "y": 600, "width": 420, "height": 700,
+              "confidence": 0.85,
+              "class": "volume",
+              "points": [
+                {"x": 0, "y": 250}, {"x": 420, "y": 250}, {"x": 420, "y": 950}, {"x": 0, "y": 950}
+              ]
+            }
+          ]
+        }
+        """
+        let holds = RoboflowHoldScanner.parseResponse(data: Data(jsonString.utf8))
+        XCTAssertEqual(holds.count, 1)
+        let h = try XCTUnwrap(holds.first)
+        XCTAssertTrue(h.id.hasPrefix("ai-"))
+        XCTAssertFalse(h.inActiveRoute) // Invisible pre-cut mask until user taps it on the photo!
+        XCTAssertEqual(h.x, 0.448, accuracy: 0.02)
+        XCTAssertEqual(h.y, 0.502, accuracy: 0.02)
+        XCTAssertGreaterThanOrEqual(h.contour?.count ?? 0, 5)
+    }
 }

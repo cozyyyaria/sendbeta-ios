@@ -4,6 +4,8 @@ import SwiftData
 struct AboutView: View {
     @Query private var routes: [Route]
     @AppStorage("scanWallEndpoint") private var scanWallEndpoint = ""
+    @AppStorage(RoboflowHoldScanner.apiKeyDefaultsKey) private var roboflowApiKey = ""
+    @AppStorage(RoboflowHoldScanner.modelIdDefaultsKey) private var roboflowModelId = ""
     private let repoURL = URL(string: "https://github.com/cozyyyaria/SendBeta")!
     @State private var storageUsed: String = "…"
     @State private var exportedDatasetURL: URL?
@@ -65,14 +67,55 @@ struct AboutView: View {
                 .card()
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Eyebrow("Hold Vision AI (YOLO-Seg + SAM 2)")
+                    Eyebrow("Hold Vision AI (Crux-Style Hold Masks)")
                     detailRow(
-                        "On-Device Core ML Model",
-                        OnDeviceHoldDetector.isModelBundled ? "HoldSeg.mlmodelc Ready ✓" : "Not bundled (using fallback)"
+                        "Active AI Engine",
+                        RoboflowHoldScanner.activeEngine.rawValue
+                    )
+                    detailRow(
+                        "On-Device Core ML",
+                        OnDeviceHoldDetector.isModelBundled ? "Bundled & Ready ✓ (Offline)" : "Not bundled (train free via Colab)"
                     )
                     Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Roboflow Cloud AI (Free Tier · Instant Setup)")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.ink)
+                        Text("Paste a free Roboflow API key and any climbing-holds Instance Segmentation model ID from Roboflow Universe (e.g. project-slug/1). Opening a route photo will pre-cut every hold invisibly like Crux.")
+                            .font(.caption2)
+                            .foregroundStyle(Color.muted)
+                        TextField("Model ID (e.g. \(RoboflowHoldScanner.exampleModelId))", text: $roboflowModelId)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(10)
+                            .background(Color.paper, in: RoundedRectangle(cornerRadius: 10))
+                        SecureField("Roboflow API Key", text: $roboflowApiKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(10)
+                            .background(Color.paper, in: RoundedRectangle(cornerRadius: 10))
+                        if !roboflowApiKey.isEmpty || !roboflowModelId.isEmpty {
+                            HStack {
+                                let cleanId = RoboflowHoldScanner.normalizeModelId(roboflowModelId)
+                                Label(
+                                    RoboflowHoldScanner.isConfigured ? "Ready: \(cleanId)" : "Enter both Model ID and API key",
+                                    systemImage: RoboflowHoldScanner.isConfigured ? "checkmark.circle.fill" : "exclamationmark.triangle"
+                                )
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(RoboflowHoldScanner.isConfigured ? Color.sbGreen : Color.coral)
+                                Spacer()
+                                Button("Clear") {
+                                    roboflowApiKey = ""
+                                    roboflowModelId = ""
+                                }
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color.danger)
+                            }
+                        }
+                    }
+                    Divider()
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Vision Server URL (Optional — YOLOv11-Seg + SAM 2)")
+                        Text("Custom Vision Server URL (Optional — Modal / FastAPI)")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Color.muted)
                         TextField("http://192.168.1.10:8000", text: $scanWallEndpoint)

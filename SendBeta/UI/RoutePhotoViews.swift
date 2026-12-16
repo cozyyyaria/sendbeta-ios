@@ -21,6 +21,7 @@ struct RoutePhotoCanvas: View {
     var compact = false
     var editable = false
     var dimBackground = false
+    var showInactiveMasks = false
     var allowZoom = false
     var drawTool: HoldDrawTool = .wand
     var tool: RouteMarkKind? = nil
@@ -376,8 +377,8 @@ struct RoutePhotoCanvas: View {
             }
         }
 
-        // 2a. Inactive holds (subtle tappable outlines when wall isn't dimmed)
-        if !dimBackground {
+        // 2a. Inactive pre-cut AI masks (invisible by default just like Crux; shown subtly only when "Peek AI" is toggled on)
+        if showInactiveMasks {
             for hold in inactiveHolds {
                 let shape = hold.shapePath(in: rect)
                 ctx.fill(shape, with: .color(Color.white.opacity(0.08)))
@@ -601,13 +602,18 @@ struct RoutePhotoEditorView: View {
     @State private var loaded = false
     @State private var watching: AppRoute?
 
-    // Whole-photo candidate cache + live CIELAB Match Holds sensitivity slider (12 strict <-> 28 loose)
+    // Crux-style invisible pre-cut AI masks (Core ML / Roboflow / Custom Server) + live Match Holds slider
     @State private var cachedWallCandidates: [WallHoldCandidate] = []
     @State private var matchSeedSignatures: [(hold: ScannedHold, signature: HoldColorSignature)] = []
     @State private var showMatchSlider = false
     @State private var matchTolerance: Double = 20.0
     @State private var enforceRouteReach = true
     @State private var matchingWall = false
+    @State private var scanningAIWall = false
+    @State private var aiMaskCount = 0
+    @State private var aiEngineUsed: AIVisionEngine = .none
+    @State private var showInactiveAIMasks = false
+    @State private var showAISetupSheet = false
 
     private var currentDrawTool: HoldDrawTool {
         switch editorTab {
@@ -638,6 +644,7 @@ struct RoutePhotoEditorView: View {
                 betaPayload: payload,
                 editable: true,
                 dimBackground: dimBackground,
+                showInactiveMasks: showInactiveAIMasks,
                 allowZoom: true,
                 drawTool: currentDrawTool,
                 tool: editorTab == .beta ? tagTool : nil,
@@ -671,7 +678,18 @@ struct RoutePhotoEditorView: View {
             payload = RouteBetaPayload.decode(route.betaSequenceJSON)
             if let loadedImg = await MediaFiles.loadPhoto(route.photoFileName, maxPixel: MediaFiles.photoMaxSide) {
                 image = loadedImg.normalizedUpImage()
+                // If a real neural network (Core ML / Roboflow / Custom YOLO-Seg) is configured,
+                // pre-cut every hold invisibly in the background so tapping the photo feels like Crux!
+                if RoboflowHoldScanner.activeEngine.isRealAI {
+                    await runAIMaskPreCut(silentIfUnconfigured: true)
+                }
             }
+        }
+        .sheet(isPresented: $showAISetupSheet) {
+            VisionAIQuickSetupSheet {
+                Task { await runAIMaskPreCut(silentIfUnconfigured: false) }
+            }
+            .presentationDetents([.medium, .large])
         }
         .sheet(item: $selectedHold) { hold in
             HoldStepsSheet(
@@ -781,6 +799,31 @@ struct RoutePhotoEditorView: View {
                 Text("\(route.name) · \(route.grade)").font(.headline).foregroundStyle(.white).lineLimit(1)
             }
             Spacer()
+
+            Button {
+                if RoboflowHoldScanner.activeEngine.isRealAI {
+                    Task { await runAIMaskPreCut(silentIfUnconfigured: false) }
+                } else {
+                    showAISetupSheet = true
+                }
+            } label: {
+                Group {
+                    if scanningAIWall {
+                        ProgressView()
+                            .tint(Color.ink)
+                            .scaleEffect(0.75)
+                    } else {
+                        Image(systemName: aiMaskCount > 0 ? "wand.and.stars.inverse" : "wand.and.stars")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(aiMaskCount > 0 ? Color.ink : .white)
+                    }
+                }
+                .frame(width: 38, height: 38)
+                .background((aiMaskCount > 0 || scanningAIWall) ? Color.lime : Color.white.opacity(0.14), in: Circle())
+            }
+            .disabled(scanningAIWall || image == nil)
+            .accessibilityLabel("AI Scan Wall Holds")
+
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) { dimBackground.toggle() }
             } label: {
@@ -851,6 +894,19 @@ struct RoutePhotoEditorView: View {
                             ChipLabel(text: autoNumberHolds ? "# Seq On" : "# Seq Off", selected: autoNumberHolds, dark: true)
                         }
                         .buttonStyle(.plain)
+                        if aiMaskCount > 0 {
+                            Button {
+                                showInactiveAIMasks.toggle()
+                            } label: {
+                                ChipLabel(
+                                    text: showInactiveAIMasks ? "AI Masks On" : "AI Ready (\(aiMaskCount))",
+                                    selected: showInactiveAIMasks,
+                                    dot: .lime,
+                                    dark: true
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                     .padding(.horizontal, 14)
                 }
@@ -1095,8 +1151,15 @@ struct RoutePhotoEditorView: View {
                     nextPayload.holds[idx].sequenceNumber = nextSequenceNumber(in: nextPayload)
                 }
             } else if nextPayload.holds[idx].role == role {
-                // Tapping an active hold with the same role removes it cleanly (Crux-style tap-to-toggle)
-                nextPayload.holds.remove(at: idx)
+                // Tapping an active hold with the same role removes it from the route cleanly:
+                // keep pre-cut AI masks as invisible tappable overlays so you can tap them back ON anytime!
+                if nextPayload.holds[idx].id.hasPrefix("ai-") {
+                    nextPayload.holds[idx].inActiveRoute = false
+                    nextPayload.holds[idx].role = nil
+                    nextPayload.holds[idx].sequenceNumber = nil
+                } else {
+                    nextPayload.holds.remove(at: idx)
+                }
                 nextPayload.steps.removeAll { $0.holdId == hold.id }
                 nextPayload.renumberSteps()
             } else {
@@ -1384,9 +1447,65 @@ struct RoutePhotoEditorView: View {
         changed = true
     }
 
+    /// Crux-style whole-photo AI pre-cut: runs ONLY a real neural network (Core ML / Roboflow / Custom Server),
+    /// lays all detected holds invisibly onto the photo (`inActiveRoute = false`), and caches their CIELAB signatures
+    /// so tapping any hold pops it cleanly out of the photo and Match Holds runs instantaneously.
+    private func runAIMaskPreCut(silentIfUnconfigured: Bool) async {
+        guard let image else { return }
+        if !RoboflowHoldScanner.activeEngine.isRealAI {
+            if !silentIfUnconfigured { showAISetupSheet = true }
+            return
+        }
+
+        scanningAIWall = true
+        defer { scanningAIWall = false }
+
+        let result = await AutoWallDetector.scanWallAIOnly(in: image)
+        aiEngineUsed = result.engine
+
+        if let err = result.errorMessage, result.holds.isEmpty {
+            Toast.show(err)
+            return
+        }
+        guard !result.holds.isEmpty else {
+            if !silentIfUnconfigured {
+                Toast.show("AI scan found 0 holds on this photo")
+            }
+            return
+        }
+
+        // Merge pre-cut AI holds invisibly behind any already-active user holds (avoid duplicates on active holds)
+        let activeExisting = payload.holds.filter(\.inActiveRoute)
+        var merged = activeExisting
+        for aiHold in result.holds {
+            let overlapsActive = activeExisting.contains { active in
+                let d = hypot(active.x - aiHold.x, active.y - aiHold.y)
+                return d < min(max(active.w, active.h), max(aiHold.w, aiHold.h)) * 0.45
+            }
+            if !overlapsActive {
+                merged.append(aiHold)
+            }
+        }
+
+        var nextPayload = payload
+        nextPayload.holds = merged
+        payload = nextPayload
+        aiMaskCount = result.holds.count
+
+        // Precompute eroded-interior CIELAB signatures for instant Match Holds slider
+        cachedWallCandidates = await Task.detached(priority: .userInitiated) {
+            AutoWallDetector.buildCandidatesWithSignatures(holds: result.holds, in: image)
+        }.value
+
+        Toast.show("\(result.engine.rawValue) mapped \(result.holds.count) holds — tap any hold on the photo")
+    }
+
     private func save() {
         route.photoMarks = RouteMarks.toJSON(marks)
-        route.betaSequenceJSON = payload.encode()
+        // Persist ONLY active holds so saved routes stay crisp and lightweight (never bloating with unselected AI masks)
+        var cleanPayload = payload
+        cleanPayload.holds = payload.holds.filter(\.inActiveRoute)
+        route.betaSequenceJSON = cleanPayload.encode()
         try? ctx.save()
         Toast.show("Route annotations saved")
         changed = false
@@ -1612,6 +1731,82 @@ private struct HoldStepsSheet: View {
                     closeUp = img
                 } else if let wallImage {
                     closeUp = HoldCropper.cropCloseUp(from: wallImage, hold: hold)
+                }
+            }
+        }
+    }
+}
+
+/// Quick inline setup sheet opened from the Route Annotator's AI Wand button when no neural network
+/// (`HoldDetector.mlpackage` or Roboflow Cloud AI) is configured yet.
+private struct VisionAIQuickSetupSheet: View {
+    var onConfiguredAndScan: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage(RoboflowHoldScanner.apiKeyDefaultsKey) private var roboflowApiKey = ""
+    @AppStorage(RoboflowHoldScanner.modelIdDefaultsKey) private var roboflowModelId = ""
+    @AppStorage("scanWallEndpoint") private var scanWallEndpoint = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Crux-Style Invisible AI Hold Masks")
+                            .font(.headline)
+                            .foregroundStyle(Color.ink)
+                        Text("Connect a free Roboflow Universe climbing-holds Instance Segmentation model (over Wi-Fi), or bundle a free Core ML HoldDetector.mlpackage trained via Google Colab for 100% offline scanning.")
+                            .font(.caption)
+                            .foregroundStyle(Color.muted)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("Option 1 — Roboflow Cloud AI (Free Tier · 2 Min)") {
+                    TextField("Model ID (e.g. \(RoboflowHoldScanner.exampleModelId))", text: $roboflowModelId)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("Roboflow API Key", text: $roboflowApiKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Text("Tip: Search \"climbing holds instance segmentation\" on universe.roboflow.com, open any public model, and paste its Model ID (project-slug/version) + your free Roboflow API key.")
+                        .font(.caption2)
+                        .foregroundStyle(Color.muted)
+                }
+
+                Section("Option 2 — Offline Core ML (Free Forever)") {
+                    HStack {
+                        Text("Bundled Core ML Model")
+                        Spacer()
+                        Text(OnDeviceHoldDetector.isModelBundled ? "Ready ✓" : "Not bundled")
+                            .foregroundStyle(OnDeviceHoldDetector.isModelBundled ? Color.sbGreen : Color.muted)
+                            .fontWeight(.semibold)
+                    }
+                    Text("Run vision-backend/train_hold_detector_colab.ipynb on a free Google Colab GPU and drag HoldDetector.mlpackage into Xcode for instant ~150 ms offline scans.")
+                        .font(.caption2)
+                        .foregroundStyle(Color.muted)
+                }
+
+                Section("Option 3 — Custom YOLO-Seg / SAM 2 Server") {
+                    TextField("https://your-modal-or-local-url", text: $scanWallEndpoint)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+            }
+            .navigationTitle("AI Hold Scanner Setup")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save & Scan") {
+                        dismiss()
+                        onConfiguredAndScan()
+                    }
+                    .fontWeight(.bold)
+                    .disabled(!RoboflowHoldScanner.activeEngine.isRealAI)
                 }
             }
         }

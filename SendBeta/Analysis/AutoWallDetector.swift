@@ -1559,9 +1559,55 @@ enum AutoWallDetector {
         return holds
     }
 
+    /// Scans the ENTIRE wall photo using ONLY a real trained neural network (Crux-style pre-cut masks):
+    /// Priority:
+    /// 1. Bundled Core ML YOLO-Seg (`HoldDetector.mlpackage` / `HoldSeg.mlpackage`) — 100% offline & free forever,
+    /// 2. Roboflow Hosted Instance Segmentation API (`outline.roboflow.com`) — free tier over Wi-Fi,
+    /// 3. Custom `/api/scan-wall` backend (Modal / local YOLOv11-Seg + SAM 2 server).
+    /// Returns all detected holds with `inActiveRoute = false` so they sit invisibly on top of the photo until tapped!
+    static func scanWallAIOnly(
+        in image: UIImage,
+        remoteEndpoint: String? = UserDefaults.standard.string(forKey: "scanWallEndpoint")
+    ) async -> (holds: [ScannedHold], engine: AIVisionEngine, errorMessage: String?) {
+        let upright = image.normalizedUpImage()
+
+        // 1. On-Device Core ML (zero latency, offline, free forever)
+        if let mlHolds = OnDeviceHoldDetector.detectHolds(in: upright), !mlHolds.isEmpty {
+            let masked = mlHolds.map { h -> ScannedHold in
+                var copy = h
+                copy.inActiveRoute = false
+                copy.role = nil
+                return copy
+            }
+            return (masked, .coreML, nil)
+        }
+
+        // 2. Roboflow Hosted Instance Segmentation API (free tier over Wi-Fi)
+        if RoboflowHoldScanner.isConfigured {
+            let rf = await RoboflowHoldScanner.detectHolds(in: upright)
+            return (rf.holds, .roboflow, rf.errorMessage)
+        }
+
+        // 3. Custom YOLOv11-Seg + SAM 2 server (Modal / local FastAPI)
+        if let url = resolvedEndpointURL(base: remoteEndpoint, path: "/api/scan-wall") {
+            if let apiHolds = await detectViaAPI(image: upright, url: url), !apiHolds.isEmpty {
+                let masked = apiHolds.map { h -> ScannedHold in
+                    var copy = h
+                    copy.inActiveRoute = false
+                    copy.role = nil
+                    return copy
+                }
+                return (masked, .customServer, nil)
+            }
+            return ([], .customServer, "Could not reach your Vision Server at \(url.host ?? "endpoint").")
+        }
+
+        return ([], .none, nil)
+    }
+
     /// Scans the ENTIRE wall photo once to produce clean, volume/wall-panel-filtered candidate holds,
     /// each pre-enriched with its eroded-interior, chalk-resistant median CIELAB `HoldColorSignature`.
-    /// Priority: Bundled Core ML YOLO-Seg -> Configured `/api/scan-wall` -> Enhanced offline candidate detector.
+    /// Priority: Bundled Core ML YOLO-Seg -> Roboflow Cloud AI -> Custom `/api/scan-wall` -> Enhanced offline candidate detector.
     static func detectWholeWallCandidates(
         in image: UIImage,
         remoteEndpoint: String? = UserDefaults.standard.string(forKey: "scanWallEndpoint")
@@ -1571,14 +1617,21 @@ enum AutoWallDetector {
 
         if let mlHolds = OnDeviceHoldDetector.detectHolds(in: upright), !mlHolds.isEmpty {
             rawHolds = mlHolds
-        } else if let url = resolvedEndpointURL(base: remoteEndpoint, path: "/api/scan-wall"),
-                  let apiHolds = await detectViaAPI(image: upright, url: url),
-                  !apiHolds.isEmpty {
-            rawHolds = apiHolds
-        } else {
-            rawHolds = await Task.detached(priority: .userInitiated) {
-                detectHoldBlobsLocally(in: upright)
-            }.value
+        } else if RoboflowHoldScanner.isConfigured {
+            let rf = await RoboflowHoldScanner.detectHolds(in: upright)
+            if !rf.holds.isEmpty { rawHolds = rf.holds }
+        }
+
+        if rawHolds.isEmpty {
+            if let url = resolvedEndpointURL(base: remoteEndpoint, path: "/api/scan-wall"),
+               let apiHolds = await detectViaAPI(image: upright, url: url),
+               !apiHolds.isEmpty {
+                rawHolds = apiHolds
+            } else {
+                rawHolds = await Task.detached(priority: .userInitiated) {
+                    detectHoldBlobsLocally(in: upright)
+                }.value
+            }
         }
 
         // Filter out oversized wall panels/volumes before computing color signatures
