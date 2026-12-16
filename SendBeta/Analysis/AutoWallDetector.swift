@@ -1161,16 +1161,19 @@ enum AutoWallDetector {
     /// accepting contours in both `[[x, y]]` compact arrays and `[{"x": x, "y": y}]` objects.
     static func parseRemoteHold(_ h: [String: Any], index: Int, defaultRole: HoldRole? = nil) -> ScannedHold {
         let contour: [NormPoint]? = {
-            if let pairs = h["contour"] as? [[Double]] {
+            if let pairs = h["contour"] as? [[NSNumber]] {
                 let pts = pairs.compactMap { pair -> NormPoint? in
                     guard pair.count >= 2 else { return nil }
-                    return NormPoint(x: min(max(pair[0], 0), 1), y: min(max(pair[1], 0), 1))
+                    return NormPoint(
+                        x: min(max(pair[0].doubleValue, 0), 1),
+                        y: min(max(pair[1].doubleValue, 0), 1)
+                    )
                 }
                 return pts.count >= 3 ? pts : nil
             }
-            if let objs = h["contour"] as? [[String: Double]] {
+            if let objs = h["contour"] as? [[String: NSNumber]] {
                 let pts = objs.compactMap { p -> NormPoint? in
-                    guard let px = p["x"], let py = p["y"] else { return nil }
+                    guard let px = p["x"]?.doubleValue, let py = p["y"]?.doubleValue else { return nil }
                     return NormPoint(x: min(max(px, 0), 1), y: min(max(py, 0), 1))
                 }
                 return pts.count >= 3 ? pts : nil
@@ -1239,16 +1242,22 @@ enum AutoWallDetector {
     }
 
     private static func detectViaAPI(image: UIImage, url: URL) async -> [ScannedHold]? {
-        let resized = resizedForInference(image, maxSide: 1024)
-        guard let jpeg = resized.jpegData(compressionQuality: 0.82) else { return nil }
+        let res = await detectViaAPIWithMeta(image: image, url: url)
+        return res?.holds
+    }
+
+    private static func detectViaAPIWithMeta(image: UIImage, url: URL) async -> (holds: [ScannedHold], modelName: String)? {
+        let resized = resizedForInference(image, maxSide: 1280)
+        guard let jpeg = resized.jpegData(compressionQuality: 0.90) else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 14
+        req.timeoutInterval = 25
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
             "imageBase64": jpeg.base64EncodedString(),
             "mimeType": "image/jpeg",
-            "wallAngle": "Vertical"
+            "wallAngle": "Vertical",
+            "confidence": Double(RoboflowHoldScanner.storedConfidencePercent) / 100.0
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -1257,9 +1266,11 @@ enum AutoWallDetector {
               let rawHolds = json["holds"] as? [[String: Any]] else {
             return nil
         }
-        return rawHolds.enumerated().map { idx, h in
+        let modelName = (json["model"] as? String) ?? "Custom Server"
+        let holds = rawHolds.enumerated().map { idx, h in
             parseRemoteHold(h, index: idx)
         }
+        return (holds, modelName)
     }
 
     /// High-accuracy offline climbing-hold detector:
@@ -1568,7 +1579,7 @@ enum AutoWallDetector {
     static func scanWallAIOnly(
         in image: UIImage,
         remoteEndpoint: String? = UserDefaults.standard.string(forKey: "scanWallEndpoint")
-    ) async -> (holds: [ScannedHold], engine: AIVisionEngine, errorMessage: String?) {
+    ) async -> (holds: [ScannedHold], engine: AIVisionEngine, modelName: String?, errorMessage: String?) {
         let upright = image.normalizedUpImage()
 
         // 1. On-Device Core ML (zero latency, offline, free forever)
@@ -1579,30 +1590,34 @@ enum AutoWallDetector {
                 copy.role = nil
                 return copy
             }
-            return (masked, .coreML, nil)
+            return (masked, .coreML, "Core ML", nil)
         }
 
-        // 2. Roboflow Hosted Instance Segmentation API (free tier over Wi-Fi)
+        // 2. Roboflow Hosted Instance Segmentation API (Keychain / env key over Wi-Fi)
         if RoboflowHoldScanner.isConfigured {
             let rf = await RoboflowHoldScanner.detectHolds(in: upright)
-            return (rf.holds, .roboflow, rf.errorMessage)
+            return (rf.holds, .roboflow, RoboflowHoldScanner.storedModelId, rf.errorMessage)
         }
 
-        // 3. Custom YOLOv11-Seg + SAM 2 server (Modal / local FastAPI)
+        // 3. Custom Vision Server (vision-backend running Roboflow climbing-hold-detection-7uehq/22 or YOLOv11-Seg)
         if let url = resolvedEndpointURL(base: remoteEndpoint, path: "/api/scan-wall") {
-            if let apiHolds = await detectViaAPI(image: upright, url: url), !apiHolds.isEmpty {
-                let masked = apiHolds.map { h -> ScannedHold in
+            if let api = await detectViaAPIWithMeta(image: upright, url: url), !api.holds.isEmpty {
+                let masked = api.holds.map { h -> ScannedHold in
                     var copy = h
+                    if !copy.id.hasPrefix("ai-") { copy.id = "ai-\(copy.id)" }
                     copy.inActiveRoute = false
                     copy.role = nil
                     return copy
                 }
-                return (masked, .customServer, nil)
+                let warn: String? = api.modelName.lowercased().contains("opencv")
+                    ? "Server ran OpenCV fallback! Restart uvicorn with ROBOFLOW_API_KEY set for full AI accuracy."
+                    : nil
+                return (masked, .customServer, api.modelName, warn)
             }
-            return ([], .customServer, "Could not reach your Vision Server at \(url.host ?? "endpoint").")
+            return ([], .customServer, nil, "Could not reach your Vision Server at \(url.host ?? "endpoint").")
         }
 
-        return ([], .none, nil)
+        return ([], .none, nil, nil)
     }
 
     /// Scans the ENTIRE wall photo once to produce clean, volume/wall-panel-filtered candidate holds,

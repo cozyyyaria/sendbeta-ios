@@ -157,16 +157,34 @@ struct RoutePhotoCanvas: View {
                   y: min(max((location.y - r.minY) / max(r.height, 1), 0), 1))
     }
 
-    /// True polygon hit-testing (`shapePath(in:).contains(location)`) first, active holds prioritized.
+    /// Precision polygon hit-testing:
+    /// 1. Exact polygon containment on active holds (smallest area wins so holds on top of volumes hit first),
+    /// 2. Exact polygon containment on invisible pre-cut AI holds (smallest area wins),
+    /// 3. Tight nearest-center fallback (<= 14pt active, <= 10pt inactive) ONLY when no polygon contains the tap.
     private func holdID(at location: CGPoint, _ r: CGRect) -> String? {
         let active = betaPayload.holds.filter(\.inActiveRoute)
         let inactive = betaPayload.holds.filter { !$0.inActiveRoute }
-        if let hit = active.last(where: { $0.contains(screenPoint: location, in: r, fallbackRadius: 20) }) {
-            return hit.id
+
+        func exactPolygonHit(in list: [ScannedHold]) -> ScannedHold? {
+            list.filter { $0.shapePath(in: r).contains(location) }
+                .min { ($0.w * $0.h) < ($1.w * $1.h) }
         }
-        if let hit = inactive.last(where: { $0.contains(screenPoint: location, in: r, fallbackRadius: 16) }) {
-            return hit.id
+        func nearestCenterHit(in list: [ScannedHold], maxRadius: CGFloat) -> ScannedHold? {
+            var best: (hold: ScannedHold, dist: CGFloat)? = nil
+            for h in list {
+                let c = toScreen(NormPoint(x: h.x, y: h.y), r)
+                let d = hypot(c.x - location.x, c.y - location.y)
+                if d <= maxRadius, best == nil || d < best!.dist {
+                    best = (h, d)
+                }
+            }
+            return best?.hold
         }
+
+        if let hit = exactPolygonHit(in: active) { return hit.id }
+        if let hit = exactPolygonHit(in: inactive) { return hit.id }
+        if let hit = nearestCenterHit(in: active, maxRadius: 14) { return hit.id }
+        if let hit = nearestCenterHit(in: inactive, maxRadius: 10) { return hit.id }
         return nil
     }
 
@@ -1210,7 +1228,7 @@ struct RoutePhotoEditorView: View {
 
     private func magicWandAddHold(role: HoldRole, at point: NormPoint) {
         if let image {
-            // Instant on-device outline first so tap feedback feels zero-latency, then refine with SAM 2 if server configured
+            // Only runs if the user tapped a spot with NO pre-cut AI hold polygon (e.g. tiny missed jib)
             var localHold = AutoWallDetector.segmentSingleHold(in: image, at: point, role: role)
             var nextPayload = payload
             let seqNum = autoNumberHolds ? nextSequenceNumber(in: nextPayload) : nil
@@ -1218,26 +1236,6 @@ struct RoutePhotoEditorView: View {
             nextPayload.holds.append(localHold)
             update(marks: marks, payload: nextPayload)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-
-            let endpoint = UserDefaults.standard.string(forKey: "scanWallEndpoint")
-            if AutoWallDetector.resolvedEndpointURL(base: endpoint, path: "/api/magic-wand") != nil {
-                let targetId = localHold.id
-                Task {
-                    let samHold = await AutoWallDetector.segmentSingleHoldAsync(
-                        in: image, at: point, role: role, remoteEndpoint: endpoint
-                    )
-                    if let idx = payload.holds.firstIndex(where: { $0.id == targetId }),
-                       let samContour = samHold.contour, samContour.count >= 3 {
-                        payload.holds[idx].contour = samContour
-                        payload.holds[idx].x = samHold.x
-                        payload.holds[idx].y = samHold.y
-                        payload.holds[idx].w = samHold.w
-                        payload.holds[idx].h = samHold.h
-                        payload.holds[idx].holdType = samHold.holdType
-                        changed = true
-                    }
-                }
-            }
         } else {
             var hold = ScannedHold(
                 id: "hold-\(UUID().uuidString.prefix(8))",
@@ -1505,7 +1503,12 @@ struct RoutePhotoEditorView: View {
             AutoWallDetector.buildCandidatesWithSignatures(holds: result.holds, in: image)
         }.value
 
-        Toast.show("\(result.engine.rawValue) mapped \(result.holds.count) holds — tap any hold on the photo")
+        if let warn = result.errorMessage {
+            Toast.show(warn)
+        } else {
+            let label = result.modelName ?? result.engine.rawValue
+            Toast.show("\(label) mapped \(result.holds.count) holds — tap any hold on the photo")
+        }
     }
 
     private func save() {
@@ -1745,9 +1748,8 @@ private struct HoldStepsSheet: View {
     }
 }
 
-/// Quick inline setup sheet opened from the Route Annotator's AI Wand button when no neural network
-/// (`HoldDetector.mlpackage` or Roboflow Cloud AI) is configured yet.
-private struct VisionAIQuickSetupSheet: View {
+/// Quick inline setup sheet opened from the Route Annotator or Wall Scanner AI Wand button.
+struct VisionAIQuickSetupSheet: View {
     var onConfiguredAndScan: () -> Void
 
     @Environment(\.dismiss) private var dismiss

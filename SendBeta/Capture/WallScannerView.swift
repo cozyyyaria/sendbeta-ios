@@ -373,6 +373,7 @@ struct WallScannerView: View {
     @State private var holdCropCache: [String: UIImage] = [:]
     @State private var holdsUndoStack: [[ScannedHold]] = []
     @State private var erasedInCurrentSwipe = 0
+    @State private var showAISetupSheet = false
 
     private var scaleRef: WallScaleReference? {
         guard let a = scalePointA, let b = scalePointB else { return nil }
@@ -407,15 +408,27 @@ struct WallScannerView: View {
                     }
                 }
 
-                // Photo Controls (Crux-style tap-to-outline — no auto-scan)
+                // Photo & AI Scan Controls (Crux-style: AI pre-cuts holds invisibly when server/model configured)
                 HStack(spacing: 10) {
                     PhotosPicker(selection: $selectedItem, matching: .images) {
                         Text("Pick Photo")
                     }
                     .buttonStyle(OutlineButtonStyle(compact: true))
 
+                    Button {
+                        if RoboflowHoldScanner.activeEngine.isRealAI {
+                            Task { await runAIPreCut() }
+                        } else {
+                            showAISetupSheet = true
+                        }
+                    } label: {
+                        Label(scanning ? "AI Scanning…" : "AI Scan", systemImage: "wand.and.stars")
+                    }
+                    .buttonStyle(PrimaryButtonStyle(compact: true))
+                    .disabled(wallImage == nil || scanning)
+
                     if !holds.isEmpty {
-                        Button("Clear Holds") {
+                        Button("Clear") {
                             clearAllHolds()
                         }
                         .buttonStyle(OutlineButtonStyle(compact: true))
@@ -481,6 +494,12 @@ struct WallScannerView: View {
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker(mode: .photo, onPhoto: { ui in loadWallImage(ui) })
                 .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showAISetupSheet) {
+            VisionAIQuickSetupSheet {
+                Task { await runAIPreCut() }
+            }
+            .presentationDetents([.medium, .large])
         }
         .fullScreenCover(isPresented: $showFullScreen) {
             if let wallImage {
@@ -1148,7 +1167,35 @@ struct WallScannerView: View {
         rejectedPoints = []
         exportedYOLOURL = nil
         tool = .addHold
-        Toast.show("Tap any hold on the wall to outline it")
+        if RoboflowHoldScanner.activeEngine.isRealAI {
+            Task { await runAIPreCut() }
+        } else {
+            Toast.show("Tap AI Scan to connect your vision server, or tap holds directly")
+        }
+    }
+
+    private func runAIPreCut() async {
+        guard let wallImage else { return }
+        scanning = true
+        defer { scanning = false }
+        let res = await AutoWallDetector.scanWallAIOnly(in: wallImage, remoteEndpoint: scanEndpoint)
+        if let err = res.errorMessage, res.holds.isEmpty {
+            Toast.show(err)
+            return
+        }
+        guard !res.holds.isEmpty else {
+            Toast.show("AI scan found 0 holds")
+            return
+        }
+        pushUndoSnapshot()
+        holds = res.holds
+        tool = .toggle
+        detectionSourceLabel = res.modelName ?? res.engine.rawValue
+        if let warn = res.errorMessage {
+            Toast.show(warn)
+        } else {
+            Toast.show("\(detectionSourceLabel ?? "AI") mapped \(res.holds.count) holds — tap any hold to select")
+        }
     }
 
     private func recluster() {
