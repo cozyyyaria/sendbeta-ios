@@ -78,36 +78,44 @@ extension View {
 struct RootView: View {
     @Environment(\.modelContext) private var ctx
     @State private var nav = AppNavigation()
+    @State private var auth = AuthManager()
     @State private var showSplash = true
 
     var body: some View {
-        TabView(selection: $nav.tab) {
-            NavigationStack { HomeView().appDestinations() }
-                .tabItem { Label("Home", systemImage: "house.fill") }
-                .tag(AppTab.home)
+        Group {
+            if auth.isSignedIn {
+                TabView(selection: $nav.tab) {
+                    NavigationStack { HomeView().appDestinations() }
+                        .tabItem { Label("Home", systemImage: "house.fill") }
+                        .tag(AppTab.home)
 
-            NavigationStack { RoutesView().appDestinations() }
-                .tabItem { Label("Routes", systemImage: "figure.climbing") }
-                .tag(AppTab.routes)
+                    NavigationStack { RoutesView().appDestinations() }
+                        .tabItem { Label("Routes", systemImage: "figure.climbing") }
+                        .tag(AppTab.routes)
 
-            NavigationStack { CaptureView(route: nil).appDestinations() }
-                .tabItem { Label("Capture", systemImage: "video.fill") }
-                .tag(AppTab.capture)
+                    NavigationStack { CaptureView(route: nil).appDestinations() }
+                        .tabItem { Label("Capture", systemImage: "video.fill") }
+                        .tag(AppTab.capture)
 
-            NavigationStack { TrainingView().appDestinations() }
-                .tabItem { Label("Training", systemImage: "timer") }
-                .tag(AppTab.training)
+                    NavigationStack { TrainingView().appDestinations() }
+                        .tabItem { Label("Training", systemImage: "timer") }
+                        .tag(AppTab.training)
 
-            NavigationStack { SocialFeedView().appDestinations() }
-                .tabItem { Label("Community", systemImage: "person.2.fill") }
-                .tag(AppTab.social)
+                    NavigationStack { SocialFeedView().appDestinations() }
+                        .tabItem { Label("Community", systemImage: "person.2.fill") }
+                        .tag(AppTab.social)
 
-            NavigationStack { GymsMapView(focusGym: nil).appDestinations() }
-                .tabItem { Label("Gyms", systemImage: "map.fill") }
-                .tag(AppTab.gyms)
+                    NavigationStack { GymsMapView(focusGym: nil).appDestinations() }
+                        .tabItem { Label("Gyms", systemImage: "map.fill") }
+                        .tag(AppTab.gyms)
+                }
+                .tint(.ink)
+            } else {
+                AuthView()
+            }
         }
-        .tint(.ink)
         .environment(nav)
+        .environment(auth)
         .overlay { ToastOverlay() }
         .overlay {
             if showSplash {
@@ -116,6 +124,9 @@ struct RootView: View {
         }
         .task {
             SeedData.seedIfNeeded(ctx)
+            if let user = auth.currentUser {
+                auth.syncToSwiftData(user, in: ctx)
+            }
             try? await Task.sleep(for: .seconds(1.5)) // 1.5 second splash, like the Android app
             withAnimation(.easeOut(duration: 0.4)) { showSplash = false }
         }

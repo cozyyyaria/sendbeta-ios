@@ -131,4 +131,37 @@ final class V5VisionPipelineTests: XCTestCase {
         XCTAssertEqual(hold.contour?.count, 4)
         XCTAssertEqual(hold.contour?.first?.x ?? 0, 0.38, accuracy: 1e-6)
     }
+
+    func testChromaWeightedDeltaEUnifies3DShadedFacetsAndRejectsWall() {
+        let litYellow = HoldColorClusterer.rgbToLab(r: 0.96, g: 0.84, b: 0.14)
+        let shadedYellow = HoldColorClusterer.rgbToLab(r: 0.66, g: 0.56, b: 0.08)
+        let grayWall = HoldColorClusterer.rgbToLab(r: 0.52, g: 0.52, b: 0.50)
+
+        let facetDist = AutoWallDetector.chromaWeightedDeltaE(litYellow, shadedYellow)
+        let wallDist = AutoWallDetector.chromaWeightedDeltaE(litYellow, grayWall)
+        XCTAssertLessThan(facetDist, 20.0)
+        XCTAssertGreaterThan(wallDist, 45.0)
+    }
+
+    func testMagicWandOutlinesTwoTonePyramidVolumeAndExpandsRim() throws {
+        // Synthetic gym wall with a 2-tone shadowed yellow pyramid volume (bright left face + shadowed right face)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 500, height: 600))
+        let wall = renderer.image { ctx in
+            UIColor(red: 0.54, green: 0.53, blue: 0.51, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 500, height: 600))
+
+            // Lit face of yellow pyramid
+            UIColor(red: 0.96, green: 0.84, blue: 0.14, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 200, y: 210, width: 42, height: 70))
+            // Shaded face of same yellow pyramid
+            UIColor(red: 0.70, green: 0.59, blue: 0.09, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 242, y: 210, width: 38, height: 70))
+        }
+
+        let hold = AutoWallDetector.segmentSingleHold(in: wall, at: NormPoint(x: 220.0 / 500.0, y: 245.0 / 600.0), role: .hand)
+        let contour = try XCTUnwrap(hold.contour)
+        XCTAssertGreaterThanOrEqual(contour.count, 4)
+        // Should capture BOTH the lit and shaded faces (total width ~80/500 = 0.16)
+        XCTAssertGreaterThan(hold.w, 0.11)
+    }
 }

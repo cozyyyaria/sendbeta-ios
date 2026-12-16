@@ -366,7 +366,8 @@ struct WallScannerView: View {
     @State private var showFullScreen = false
     @State private var rejectedPoints: [NormPoint] = []
     @State private var exportedYOLOURL: URL?
-    @State private var spotlight = false
+    @State private var spotlight = true
+    @State private var showSequenceOverlay = false
     @State private var highlightedHoldId: String?
     @State private var inspectingHold: ScannedHold?
     @State private var holdCropCache: [String: UIImage] = [:]
@@ -584,6 +585,7 @@ struct WallScannerView: View {
                     scalePointB: scalePointB,
                     scaleKnownCm: scaleKnownCm,
                     spotlight: spotlight,
+                    showSequenceOverlay: showSequenceOverlay,
                     highlightedHoldId: highlightedHoldId,
                     eraseMode: tool == .erase,
                     onTapPoint: { pt in
@@ -601,15 +603,27 @@ struct WallScannerView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay(alignment: .topLeading) {
                     if !holds.filter(\.inActiveRoute).isEmpty {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.2)) { spotlight.toggle() }
-                        } label: {
-                            Label(spotlight ? "Spotlight On" : "Spotlight", systemImage: spotlight ? "sun.max.fill" : "sun.max")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(spotlight ? Color.ink : .white)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 7)
-                                .background(spotlight ? Color.lime : Color.black.opacity(0.65), in: Capsule())
+                        HStack(spacing: 6) {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) { spotlight.toggle() }
+                            } label: {
+                                Label(spotlight ? "Dimmed" : "Full Wall", systemImage: spotlight ? "sun.max.fill" : "sun.max")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(spotlight ? Color.ink : .white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(spotlight ? Color.lime : Color.black.opacity(0.65), in: Capsule())
+                            }
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) { showSequenceOverlay.toggle() }
+                            } label: {
+                                Label(showSequenceOverlay ? "#" : "Clean", systemImage: showSequenceOverlay ? "number" : "sparkles")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(showSequenceOverlay ? Color.ink : .white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(showSequenceOverlay ? Color.lime : Color.black.opacity(0.65), in: Capsule())
+                            }
                         }
                         .padding(10)
                     }

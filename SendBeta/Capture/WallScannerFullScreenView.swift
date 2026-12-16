@@ -11,7 +11,8 @@ struct WallHoldCanvas: View {
     let scalePointA: NormPoint?
     let scalePointB: NormPoint?
     let scaleKnownCm: Double
-    var spotlight: Bool = false
+    var spotlight: Bool = true
+    var showSequenceOverlay: Bool = false
     var highlightedHoldId: String? = nil
     var eraseMode: Bool = false
     var onTapPoint: (NormPoint) -> Void
@@ -35,7 +36,7 @@ struct WallHoldCanvas: View {
                     scalePointA: scalePointA,
                     scalePointB: scalePointB,
                     scaleKnownCm: scaleKnownCm,
-                    showNumbers: true,
+                    showNumbers: showSequenceOverlay,
                     spotlight: spotlight,
                     highlightedHoldId: highlightedHoldId,
                     eraseBrushPoint: eraseLocation
@@ -102,9 +103,10 @@ struct WallHoldCanvas: View {
         let inactive = holds.filter { !$0.inActiveRoute }
         let active = holds.filter(\.inActiveRoute)
 
-        // Spotlight mode: dim non-route wall so ONLY active scanned holds shine through at 100% brightness
+        // Spotlight mode (Crux style): gently dim the gym & non-route holds (~42%)
+        // so active holds shine through at 100% original crisp brightness with solid white outlines.
         if spotlight && !active.isEmpty {
-            ctx.fill(Path(rect), with: .color(.black.opacity(0.64)))
+            ctx.fill(Path(rect), with: .color(.black.opacity(0.42)))
             for hold in active {
                 var clipped = ctx
                 clipped.clip(to: hold.shapePath(in: rect))
@@ -112,8 +114,8 @@ struct WallHoldCanvas: View {
             }
         }
 
-        // 1. Bottom-to-top spatial progression line
-        if orderedHolds.count >= 2 {
+        // 1. Optional bottom-to-top spatial progression line (shown when sequence overlay is toggled on)
+        if showNumbers && orderedHolds.count >= 2 {
             var seq = Path()
             seq.move(to: toScreen(NormPoint(x: orderedHolds[0].x, y: orderedHolds[0].y)))
             for h in orderedHolds.dropFirst() {
@@ -121,30 +123,28 @@ struct WallHoldCanvas: View {
             }
             var lineCtx = ctx
             lineCtx.addFilter(.shadow(color: .black.opacity(0.65), radius: 3))
-            lineCtx.stroke(seq, with: .color(.white.opacity(0.9)), style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
+            lineCtx.stroke(seq, with: .color(.white.opacity(0.85)), style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
         }
 
-        // 2. Inactive holds first (subtle outline), then active route holds reshaped to their exact contour
+        // 2. Inactive holds first (subtle dashed outline only when spotlight is off)
         if !spotlight {
             for hold in inactive {
                 let shape = hold.shapePath(in: rect)
-                ctx.fill(shape, with: .color(Color.black.opacity(0.16)))
-                ctx.stroke(shape, with: .color(Color.white.opacity(0.55)), lineWidth: 1.2)
+                ctx.fill(shape, with: .color(Color.black.opacity(0.12)))
+                ctx.stroke(shape, with: .color(Color.white.opacity(0.45)), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
             }
         }
 
+        // 3. Active holds: crisp, smooth white vector outline hugging each hold silhouette (Crux style)
         for hold in active {
             let isHighlighted = hold.id == highlightedHoldId
             let shape = hold.shapePath(in: rect)
-            if !spotlight {
-                ctx.fill(shape, with: .color(Color(hex: hold.colorHex).opacity(isHighlighted ? 0.42 : 0.28)))
-            }
             var strokeCtx = ctx
-            strokeCtx.addFilter(.shadow(color: (isHighlighted ? Color.gold : .black).opacity(0.75), radius: isHighlighted ? 6 : 2))
+            strokeCtx.addFilter(.shadow(color: (isHighlighted ? Color.gold : .black).opacity(0.75), radius: isHighlighted ? 5 : 2.5))
             strokeCtx.stroke(
                 shape,
-                with: .color(isHighlighted ? Color.gold : Color.lime),
-                style: StrokeStyle(lineWidth: isHighlighted ? 3.5 : 2.4, lineJoin: .round)
+                with: .color(isHighlighted ? Color.gold : .white),
+                style: StrokeStyle(lineWidth: isHighlighted ? 3.8 : 3.0, lineCap: .round, lineJoin: .round)
             )
 
             if showNumbers, let num = orderLookup[hold.id] {
@@ -153,7 +153,7 @@ struct WallHoldCanvas: View {
                 let sz = text.measure(in: CGSize(width: 40, height: 20))
                 let w = max(sz.width + 8, 17)
                 let pill = Path(roundedRect: CGRect(x: c.x - w / 2, y: c.y - 8.5, width: w, height: 17), cornerRadius: 8.5)
-                ctx.fill(pill, with: .color(isHighlighted ? .gold : .lime))
+                ctx.fill(pill, with: .color(isHighlighted ? .gold : .white))
                 ctx.stroke(pill, with: .color(.ink), lineWidth: 1.2)
                 ctx.draw(text, at: c)
             }
@@ -255,7 +255,7 @@ struct WallScannerFullScreenView: View {
                         scalePointA: scalePointA,
                         scalePointB: scalePointB,
                         scaleKnownCm: scaleKnownCm,
-                        showNumbers: true,
+                        showNumbers: false,
                         spotlight: spotlight,
                         eraseBrushPoint: eraseBrushLocation
                     )

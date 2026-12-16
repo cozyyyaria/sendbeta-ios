@@ -256,9 +256,10 @@ struct RoutePhotoCanvas: View {
         let inactiveHolds = holds.filter { !$0.inActiveRoute }
         let holdMap = Dictionary(uniqueKeysWithValues: holds.map { ($0.id, $0) })
 
-        // Background wall dimming (Crux spotlight effect): dim non-route wall so active holds shine at 100%
+        // Background wall dimming (Crux spotlight effect): gently dim the gym (~44%)
+        // so active holds shine through at 100% original crisp brightness.
         if dimBackground && !activeHolds.isEmpty {
-            ctx.fill(Path(rect), with: .color(.black.opacity(0.65)))
+            ctx.fill(Path(rect), with: .color(.black.opacity(0.44)))
             for hold in activeHolds {
                 var clipped = ctx
                 clipped.clip(to: hold.shapePath(in: rect))
@@ -304,7 +305,7 @@ struct RoutePhotoCanvas: View {
             }
         }
 
-        // 2b. Active route holds with role-colored vector contours + sequence / limb badges
+        // 2b. Active route holds with crisp Crux-style white vector contours (plus role badges when set)
         for hold in activeHolds {
             let p = toScreen(NormPoint(x: hold.x, y: hold.y), rect)
             let stepsForHold = betaPayload.steps(for: hold.id)
@@ -312,25 +313,23 @@ struct RoutePhotoCanvas: View {
             let role = hold.effectiveRole
             let shape = hold.shapePath(in: rect)
 
-            if !dimBackground {
-                ctx.fill(shape, with: .color(role.strokeColor.opacity(lifted ? 0.34 : 0.22)))
-            }
+            // Crisp white outline hugging the hold silhouette (just like Crux) — role color only used as outer accent when explicit
+            let outlineColor: Color = (hold.role == nil || hold.role == .hand) ? .white : role.strokeColor
 
-            // Outer glow + crisp vector polygon outline
             var strokeCtx = ctx
-            strokeCtx.addFilter(.shadow(color: role.strokeColor.opacity(dimBackground ? 0.85 : 0.45), radius: lifted ? 7 : 3))
+            strokeCtx.addFilter(.shadow(color: Color.black.opacity(0.75), radius: lifted ? 6 : 2.5))
             strokeCtx.stroke(
                 shape,
-                with: .color(role.strokeColor),
-                style: StrokeStyle(lineWidth: lifted ? 3.5 : (compact ? 2.0 : 2.8), lineJoin: .round)
+                with: .color(outlineColor),
+                style: StrokeStyle(lineWidth: lifted ? 3.8 : (compact ? 2.4 : 3.0), lineCap: .round, lineJoin: .round)
             )
 
-            // Double-ring indicator on Start and Finish holds (matching gym tape conventions)
+            // Clean double-tape ring on Start and Finish holds
             if role == .start || role == .finish {
                 ctx.stroke(
                     shape,
-                    with: .color(.white.opacity(0.85)),
-                    style: StrokeStyle(lineWidth: compact ? 0.9 : 1.2, dash: [4, 3])
+                    with: .color(.white.opacity(0.95)),
+                    style: StrokeStyle(lineWidth: compact ? 1.0 : 1.3, dash: [5, 3])
                 )
             }
 
@@ -486,8 +485,8 @@ struct RoutePhotoEditorView: View {
     @State private var activeLimb: LimbCode? = nil
     @State private var activeGrip: GripType = .crimp
     @State private var tagTool: RouteMarkKind? = nil
-    @State private var dimBackground = false
-    @State private var autoNumberHolds = true
+    @State private var dimBackground = true
+    @State private var autoNumberHolds = false
 
     @State private var selectedHold: ScannedHold?
     @State private var selectedMark: RouteMark?

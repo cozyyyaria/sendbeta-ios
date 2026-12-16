@@ -8,6 +8,7 @@ struct ClimberProfileView: View {
     var snapshot: ClimberProfileSnapshot? = nil
 
     @Environment(\.modelContext) private var ctx
+    @Environment(AuthManager.self) private var auth
     @Query private var profiles: [ClimberProfile]
     @Query(sort: \Route.createdAt, order: .reverse) private var routes: [Route]
     @Query(sort: \Gym.sortOrder) private var gyms: [Gym]
@@ -26,14 +27,15 @@ struct ClimberProfileView: View {
         let stats = ClimberStatsEngine.compute(entries: entries, joinedGyms: joinedNames)
         return ClimberProfileSnapshot(
             id: "current-user",
-            displayName: activeProfile?.displayName ?? "Ariana",
-            handle: activeProfile?.handle ?? "cozyyyaria",
-            homeGymName: activeProfile?.homeGymName ?? memberships.first(where: \.isHomeGym)?.gymName ?? gyms.first?.name ?? "The Rock Oasis",
-            homeCity: activeProfile?.homeCity ?? "Toronto, ON",
-            bio: "Climbing smarter beta and logging sends on SendBeta.",
-            avatarHex: 0xD9FF52,
+            displayName: auth.currentUser?.displayName ?? activeProfile?.displayName ?? "Ariana",
+            handle: auth.currentUser?.handle ?? activeProfile?.handle ?? "cozyyyaria",
+            homeGymName: auth.currentUser?.homeGymName ?? activeProfile?.homeGymName ?? memberships.first(where: \.isHomeGym)?.gymName ?? gyms.first?.name ?? "The Rock Oasis",
+            homeCity: auth.currentUser?.homeCity ?? activeProfile?.homeCity ?? "Toronto, ON",
+            bio: (auth.currentUser?.bio.isEmpty == false ? auth.currentUser?.bio : nil)
+                ?? (auth.isAdmin ? "Gym Admin & Head Coach · Building better beta on SendBeta." : "Climbing smarter beta and logging sends on SendBeta."),
+            avatarHex: auth.currentUser?.avatarHex ?? (auth.isAdmin ? 0xD9FF52 : 0x79B9FF),
             memberGyms: joinedNames,
-            joinedAt: memberships.last?.joinedAt ?? .now,
+            joinedAt: auth.currentUser?.createdAt ?? memberships.last?.joinedAt ?? .now,
             isCurrentUser: true,
             stats: stats
         )
@@ -60,6 +62,9 @@ struct ClimberProfileView: View {
                 milestonesCard(stats: stats)
                 if !user.memberGyms.isEmpty {
                     memberGymsCard(user: user)
+                }
+                if user.isCurrentUser {
+                    accountSessionCard
                 }
             }
             .padding(.horizontal, 16)
@@ -107,12 +112,12 @@ struct ClimberProfileView: View {
                             .font(.title2.weight(.heavy))
                             .foregroundStyle(.white)
                         if user.isCurrentUser {
-                            Text("YOU")
+                            Text(auth.currentUser?.role.shortBadge ?? "YOU")
                                 .font(.caption2.weight(.heavy))
                                 .foregroundStyle(Color.ink)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
-                                .background(Color.lime, in: Capsule())
+                                .background(auth.isAdmin ? Color.lime : Color.sbBlue, in: Capsule())
                         }
                     }
                     Text("@\(user.handle) · \(user.homeCity)")
@@ -149,7 +154,7 @@ struct ClimberProfileView: View {
                 Spacer()
 
                 if user.isCurrentUser {
-                    Button("Edit Account") { showEditAccount = true }
+                    Button("Edit Profile") { showEditAccount = true }
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
@@ -523,6 +528,62 @@ struct ClimberProfileView: View {
         .card()
     }
 
+    private var accountSessionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Eyebrow("Account & Role")
+            if let acc = auth.currentUser {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(acc.email).font(.subheadline.weight(.bold)).foregroundStyle(Color.ink)
+                        Text(acc.role.rawValue).font(.caption).foregroundStyle(Color.muted)
+                    }
+                    Spacer()
+                    Text(acc.role.shortBadge)
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(Color.ink)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(acc.role.isAdmin ? Color.lime : Color.sbBlue.opacity(0.6), in: Capsule())
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Quick Switch Account")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.muted)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(auth.accounts) { acc in
+                            let active = acc.id == auth.currentUser?.id
+                            Button {
+                                _ = auth.quickSignIn(email: acc.email, ctx: ctx)
+                                Toast.show("Switched to \(acc.displayName) (\(acc.role.shortBadge))")
+                            } label: {
+                                ChipLabel(
+                                    text: "\(acc.displayName.split(separator: " ").first.map(String.init) ?? acc.displayName) (\(acc.role.shortBadge))",
+                                    selected: active,
+                                    dot: acc.role.isAdmin ? .sbGreen : .sbBlue
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            Button(role: .destructive) {
+                auth.signOut()
+                Toast.show("Signed out")
+            } label: {
+                Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+            .buttonStyle(OutlineButtonStyle(compact: true))
+        }
+        .card()
+    }
+
     private func legendDot(_ color: Color, _ label: String) -> some View {
         HStack(spacing: 5) {
             Circle().fill(color).frame(width: 8, height: 8)
@@ -654,17 +715,30 @@ struct AccountEditorSheet: View {
     let memberships: [GymMembership]
 
     @Environment(\.modelContext) private var ctx
+    @Environment(AuthManager.self) private var auth
     @Environment(\.dismiss) private var dismiss
 
     @State private var displayName = "Ariana"
     @State private var handle = "cozyyyaria"
+    @State private var bio = ""
+    @State private var avatarHex: UInt32 = 0xD9FF52
+    @State private var favoriteStyle = "Overhang"
     @State private var homeCity = "Toronto, ON"
     @State private var homeGymName = "The Rock Oasis"
+
+    private let avatarPalette: [(String, UInt32)] = [
+        ("Lime", 0xD9FF52),
+        ("Sky", 0x79B9FF),
+        ("Coral", 0xFF7F66),
+        ("Violet", 0xB69AFF),
+        ("Gold", 0xEDAF27),
+        ("Mint", 0x4ECDC4),
+    ]
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Climber Account") {
+                Section("Profile Basics") {
                     TextField("Display Name", text: $displayName)
                     HStack {
                         Text("@").foregroundStyle(Color.muted)
@@ -672,7 +746,31 @@ struct AccountEditorSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
+                    TextField("Short Bio", text: $bio, axis: .vertical)
+                        .lineLimit(2...4)
+                    Picker("Favorite Style", selection: $favoriteStyle) {
+                        ForEach(RouteStyle.styleTags, id: \.self) { Text($0).tag($0) }
+                    }
                     TextField("Home City", text: $homeCity)
+                }
+
+                Section("Avatar Color") {
+                    HStack(spacing: 12) {
+                        ForEach(avatarPalette, id: \.1) { _, hex in
+                            Button {
+                                avatarHex = hex
+                            } label: {
+                                Circle()
+                                    .fill(Color(hex: hex))
+                                    .frame(width: 34, height: 34)
+                                    .overlay(
+                                        Circle().stroke(Color.ink, lineWidth: avatarHex == hex ? 3 : 0)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
                 }
 
                 Section("Home Gym") {
@@ -705,7 +803,7 @@ struct AccountEditorSheet: View {
                     }
                 }
             }
-            .navigationTitle("Your Account")
+            .navigationTitle("Edit Profile & Basics")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -714,7 +812,15 @@ struct AccountEditorSheet: View {
                 }
             }
             .onAppear {
-                if let profile {
+                if let acc = auth.currentUser {
+                    displayName = acc.displayName
+                    handle = acc.handle
+                    bio = acc.bio
+                    avatarHex = acc.avatarHex
+                    favoriteStyle = acc.favoriteStyle
+                    homeCity = acc.homeCity
+                    homeGymName = acc.homeGymName
+                } else if let profile {
                     displayName = profile.displayName
                     handle = profile.handle
                     homeCity = profile.homeCity
@@ -788,7 +894,17 @@ struct AccountEditorSheet: View {
         }
 
         try? ctx.save()
-        Toast.show("Account updated")
+        auth.updateCurrentAccount(
+            displayName: finalName,
+            handle: finalHandle,
+            homeCity: cleanCity.isEmpty ? "Toronto, ON" : cleanCity,
+            homeGymName: homeGymName,
+            bio: bio.trimmingCharacters(in: .whitespacesAndNewlines),
+            avatarHex: avatarHex,
+            favoriteStyle: favoriteStyle,
+            ctx: ctx
+        )
+        Toast.show("Profile updated")
         dismiss()
     }
 }

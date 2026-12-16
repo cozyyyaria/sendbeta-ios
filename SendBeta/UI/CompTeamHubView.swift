@@ -25,6 +25,7 @@ struct CompTeamHubView: View {
     }
 
     @Environment(\.modelContext) private var ctx
+    @Environment(AuthManager.self) private var auth
     @Query private var profiles: [ClimberProfile]
     @Query(sort: \Route.createdAt, order: .reverse) private var allRoutes: [Route]
     @Query(sort: \TeamAthlete.fullName) private var allAthletes: [TeamAthlete]
@@ -150,6 +151,7 @@ struct CompTeamHubView: View {
         .navigationTitle("\(gym.chipLabel) Team")
         .navigationBarTitleDisplayMode(.inline)
         .task {
+            role = auth.currentUser?.role.defaultTeamPerspective ?? .athlete
             // Auto-sync any sends/flashes logged on the gym's routes directly into active assignments
             AssignmentSyncEngine.syncFromRoutes(
                 assignments: assignments,
@@ -248,10 +250,27 @@ struct CompTeamHubView: View {
     }
 
     private var roleSwitcher: some View {
-        Picker("View as", selection: $role) {
-            ForEach(TeamRolePerspective.allCases) { Text($0.rawValue).tag($0) }
+        Group {
+            if auth.isAdmin {
+                Picker("View as", selection: $role) {
+                    ForEach(TeamRolePerspective.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.badge.shield.checkmark.fill")
+                        .foregroundStyle(Color.sbGreen)
+                    Text("Signed in as \(auth.currentUser?.role.rawValue ?? "Climber") · Admin/Coach tools locked")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.muted)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.line, lineWidth: 1))
+            }
         }
-        .pickerStyle(.segmented)
     }
 
     private var sectionTabs: some View {

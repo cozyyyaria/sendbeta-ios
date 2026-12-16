@@ -12,11 +12,10 @@ import MapKit
 struct GymHomeView: View {
     let gym: Gym
 
-    enum Tab: String, CaseIterable, Identifiable {
-        case blackboard = "Blackboard"
-        case climbs = "Custom Climbs"
+    enum SectionPage: String, Identifiable, Hashable {
+        case customClimbs = "Custom Climbs"
         case leaderboard = "Leaderboard"
-        case comps = "Competitions"
+        case competitions = "Competitions"
         var id: String { rawValue }
     }
 
@@ -27,9 +26,10 @@ struct GymHomeView: View {
     @Query(sort: \GymBlackboardPost.createdAt, order: .reverse) private var allPosts: [GymBlackboardPost]
     @Query(sort: \GymCompetition.startDate, order: .reverse) private var allComps: [GymCompetition]
 
-    @State private var tab: Tab = .blackboard
     @State private var leaderboardSort: LeaderboardSort = .points
     @State private var pushed: AppRoute?
+    @State private var openedPage: SectionPage?
+    @State private var createdRouteToAnnotate: Route?
     @State private var showNewPost = false
     @State private var showContactSheet = false
     @State private var showNewCustomClimb = false
@@ -74,21 +74,11 @@ struct GymHomeView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 18) {
                 gymHeroCard
-                compTeamBanner
-                tabPicker
-                switch tab {
-                case .blackboard:
-                    blackboardSection
-                    contactPreviewCard
-                case .climbs:
-                    customClimbsSection
-                case .leaderboard:
-                    leaderboardSection
-                case .comps:
-                    competitionsSection
-                }
+                featureCardsGrid
+                blackboardSection
+                contactPreviewCard
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -109,6 +99,28 @@ struct GymHomeView: View {
             }
         }
         .navigationDestination(item: $pushed) { $0.view }
+        .navigationDestination(item: $openedPage) { page in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    switch page {
+                    case .customClimbs:
+                        customClimbsSection
+                    case .leaderboard:
+                        leaderboardSection
+                    case .competitions:
+                        competitionsSection
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .background(Color.paper)
+            .navigationTitle("\(gym.chipLabel) · \(page.rawValue)")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(item: $createdRouteToAnnotate) { route in
+                RoutePhotoEditorView(route: route)
+            }
+        }
         .sheet(isPresented: $showNewPost) {
             NewBlackboardPostSheet(gymName: gym.name, profile: activeProfile)
                 .presentationDetents([.medium])
@@ -119,7 +131,7 @@ struct GymHomeView: View {
         }
         .sheet(isPresented: $showNewCustomClimb) {
             NewCustomClimbSheet(gym: gym, profile: activeProfile) { createdRoute in
-                pushed = .photoEditor(createdRoute)
+                createdRouteToAnnotate = createdRoute
             }
             .presentationDetents([.large])
         }
@@ -235,49 +247,108 @@ struct GymHomeView: View {
         return (isOpen, detail)
     }
 
-    private var compTeamBanner: some View {
-        Button { pushed = .compTeam(gym) } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "person.3.sequence.fill")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(Color.ink)
-                    .frame(width: 44, height: 44)
-                    .background(Color.lime, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Eyebrow("Coaches · Athletes · Parents")
-                    Text("Comp Team & Coach Hub")
-                        .font(.headline.weight(.heavy))
-                        .foregroundStyle(Color.ink)
-                    Text("Wall assignments, mock comps, dues, attendance & waivers")
-                        .font(.caption)
-                        .foregroundStyle(Color.muted)
-                        .lineLimit(1)
+    // MARK: - Feature Button Cards (Custom Climbs, Leaderboard, Competitions, Comp Team)
+
+    private var featureCardsGrid: some View {
+        let liveCompCount = gymComps.filter(\.isLive).count
+        let topClimberName = leaderboardEntries.first?.profile.displayName.split(separator: " ").first.map(String.init)
+        let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Eyebrow("Explore \(gym.chipLabel)")
+            LazyVGrid(columns: columns, spacing: 12) {
+                gymFeatureCard(
+                    title: "Custom Climbs",
+                    subtitle: "Annotate & share routes",
+                    badge: "\(gymRoutes.count) \(gymRoutes.count == 1 ? "climb" : "climbs")",
+                    icon: "wand.and.stars",
+                    accent: .lime
+                ) {
+                    openedPage = .customClimbs
                 }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Color.muted)
+
+                gymFeatureCard(
+                    title: "Leaderboard",
+                    subtitle: topClimberName.map { "#1 \($0) · \(leaderboardEntries.count) ranked" } ?? "Gym rankings & profiles",
+                    badge: "\(leaderboardEntries.count) climbers",
+                    icon: "trophy.fill",
+                    accent: .gold
+                ) {
+                    openedPage = .leaderboard
+                }
+
+                gymFeatureCard(
+                    title: "Competitions",
+                    subtitle: "Events & live scorecards",
+                    badge: liveCompCount > 0 ? "\(liveCompCount) Live" : "\(gymComps.count) \(gymComps.count == 1 ? "comp" : "comps")",
+                    icon: "flag.checkered",
+                    accent: .coral
+                ) {
+                    openedPage = .competitions
+                }
+
+                gymFeatureCard(
+                    title: "Comp Team",
+                    subtitle: "Coaches, dues & rosters",
+                    badge: "Team Hub",
+                    icon: "person.3.sequence.fill",
+                    accent: .sbBlue
+                ) {
+                    pushed = .compTeam(gym)
+                }
             }
-            .card(padding: 13)
         }
-        .buttonStyle(.plain)
     }
 
-    // MARK: - Section Switcher
-
-    private var tabPicker: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(Tab.allCases) { item in
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) { tab = item }
-                    } label: {
-                        ChipLabel(text: item.rawValue, selected: tab == item)
-                    }
-                    .buttonStyle(.plain)
+    private func gymFeatureCard(
+        title: String,
+        subtitle: String,
+        badge: String,
+        icon: String,
+        accent: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    Image(systemName: icon)
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(Color.ink)
+                        .frame(width: 40, height: 40)
+                        .background(accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.muted)
+                        .padding(.top, 4)
                 }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.headline.weight(.heavy))
+                        .foregroundStyle(Color.ink)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(Color.muted)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 0)
+
+                Text(badge)
+                    .font(.caption2.weight(.heavy))
+                    .foregroundStyle(Color.ink)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(accent.opacity(0.32), in: Capsule())
             }
+            .frame(maxWidth: .infinity, minHeight: 138, alignment: .leading)
+            .card(padding: 14)
+            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 1. Gym Blackboard
@@ -463,11 +534,7 @@ struct GymHomeView: View {
                 .card()
             } else {
                 ForEach(gymRoutes) { route in
-                    GymCustomClimbCard(
-                        route: route,
-                        onOpenDetail: { pushed = .routeDetail(route) },
-                        onAnnotatePhoto: { pushed = .photoEditor(route) }
-                    )
+                    GymCustomClimbCard(route: route)
                 }
             }
         }
@@ -512,9 +579,7 @@ struct GymHomeView: View {
 
             VStack(spacing: 10) {
                 ForEach(leaderboardEntries) { entry in
-                    Button {
-                        pushed = .profile(entry.profile.isCurrentUser ? nil : entry.profile)
-                    } label: {
+                    NavigationLink(value: AppRoute.profile(entry.profile.isCurrentUser ? nil : entry.profile)) {
                         leaderboardRow(entry)
                     }
                     .buttonStyle(.plain)
@@ -641,10 +706,7 @@ struct GymHomeView: View {
                 ForEach(gymComps) { comp in
                     GymCompetitionCard(
                         comp: comp,
-                        leaderboard: leaderboardEntries,
-                        onOpenProfile: { snap in
-                            pushed = .profile(snap.isCurrentUser ? nil : snap)
-                        }
+                        leaderboard: leaderboardEntries
                     )
                 }
             }
@@ -704,8 +766,6 @@ struct GymHomeView: View {
 
 private struct GymCustomClimbCard: View {
     let route: Route
-    var onOpenDetail: () -> Void
-    var onAnnotatePhoto: () -> Void
 
     @Environment(\.modelContext) private var ctx
     @State private var photo: UIImage?
@@ -716,16 +776,18 @@ private struct GymCustomClimbCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if route.photoFileName != nil {
-                RoutePhotoCanvas(
-                    image: photo,
-                    marks: marks,
-                    betaPayload: payload,
-                    compact: true,
-                    dimBackground: !payload.holds.filter(\.inActiveRoute).isEmpty
-                )
-                .frame(height: 190)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .onTapGesture { onOpenDetail() }
+                NavigationLink(value: AppRoute.routeDetail(route)) {
+                    RoutePhotoCanvas(
+                        image: photo,
+                        marks: marks,
+                        betaPayload: payload,
+                        compact: true,
+                        dimBackground: !payload.holds.filter(\.inActiveRoute).isEmpty
+                    )
+                    .frame(height: 190)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .buttonStyle(.plain)
             }
 
             HStack(alignment: .top) {
@@ -752,13 +814,13 @@ private struct GymCustomClimbCard: View {
             }
 
             HStack(spacing: 8) {
-                Button { onOpenDetail() } label: {
+                NavigationLink(value: AppRoute.routeDetail(route)) {
                     Text("Open Climb")
                 }
                 .buttonStyle(OutlineButtonStyle(compact: true))
 
                 if route.photoFileName != nil {
-                    Button { onAnnotatePhoto() } label: {
+                    NavigationLink(value: AppRoute.photoEditor(route)) {
                         Label("Annotate", systemImage: "wand.and.stars")
                     }
                     .buttonStyle(PrimaryButtonStyle(compact: true))
@@ -784,7 +846,6 @@ private struct GymCustomClimbCard: View {
 private struct GymCompetitionCard: View {
     let comp: GymCompetition
     let leaderboard: [GymLeaderboardEntry]
-    var onOpenProfile: (ClimberProfileSnapshot) -> Void
 
     @Environment(\.modelContext) private var ctx
     @State private var expanded = true
@@ -901,7 +962,7 @@ private struct GymCompetitionCard: View {
                     Eyebrow("Top Comp Standings")
                     ForEach(Array(leaderboard.prefix(3))) { entry in
                         let pts = entry.profile.isCurrentUser ? comp.userScore : max(120, entry.profile.stats.leaderboardPoints / 3)
-                        Button { onOpenProfile(entry.profile) } label: {
+                        NavigationLink(value: AppRoute.profile(entry.profile.isCurrentUser ? nil : entry.profile)) {
                             HStack {
                                 Text("#\(entry.rank)")
                                     .font(.caption.weight(.heavy))

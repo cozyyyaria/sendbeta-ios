@@ -301,5 +301,10 @@ struct SocialFeedView: View {
         }
         .background(Color.paper.ignoresSafeArea())
         .navigationTitle("Community")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                ProfileNavButton(size: 30)
+            }
+        }
     }
 }

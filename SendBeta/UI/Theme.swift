@@ -212,6 +212,24 @@ struct OutlineButtonStyle: ButtonStyle {
     }
 }
 
+/// Reusable top-right profile avatar icon that navigates to the signed-in user's own profile.
+struct ProfileNavButton: View {
+    @Environment(AuthManager.self) private var auth
+    var size: CGFloat = 34
+
+    var body: some View {
+        NavigationLink(value: AppRoute.profile(nil)) {
+            Text(auth.currentUser?.initials ?? "AC")
+                .font(.system(size: size * 0.40, weight: .heavy, design: .rounded))
+                .foregroundStyle(Color.ink)
+                .frame(width: size, height: size)
+                .background(Color(hex: auth.currentUser?.avatarHex ?? 0xD9FF52), in: Circle())
+                .overlay(Circle().stroke(Color.ink.opacity(0.18), lineWidth: 1))
+        }
+        .accessibilityLabel("My Profile")
+    }
+}
+
 /// Tap-to-set 1–5 stars.
 struct StarPicker: View {
     @Binding var rating: Int

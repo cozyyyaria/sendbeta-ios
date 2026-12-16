@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import Combine
 import AudioToolbox
 import UIKit
 
@@ -75,6 +76,11 @@ struct TrainingView: View {
         }
         .background(Color.paper.ignoresSafeArea())
         .navigationTitle("Training")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                ProfileNavButton(size: 30)
+            }
+        }
         .onReceive(timer) { _ in tickTimer() }
     }
 

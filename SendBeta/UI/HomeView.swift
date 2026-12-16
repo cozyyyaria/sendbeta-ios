@@ -9,12 +9,13 @@ struct HomeView: View {
     @Query private var profiles: [ClimberProfile]
     @Query(sort: \GymMembership.joinedAt, order: .reverse) private var memberships: [GymMembership]
     @Environment(AppNavigation.self) private var nav
+    @Environment(AuthManager.self) private var auth
     @State private var selectedHeatmapDay: ActivityDay?
 
     private var activeProfile: ClimberProfile? { profiles.first }
 
     private var displayName: String {
-        activeProfile?.displayName ?? "Ariana"
+        auth.currentUser?.displayName ?? activeProfile?.displayName ?? "Ariana"
     }
 
     private var initials: String {
@@ -87,8 +88,18 @@ struct HomeView: View {
     private var header: some View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 4) {
-                Eyebrow(Fmt.longDate(.now))
-                Text("Hello, \(displayName)")
+                HStack(spacing: 6) {
+                    Eyebrow(Fmt.longDate(.now))
+                    if let badge = auth.currentUser?.role.shortBadge {
+                        Text(badge)
+                            .font(.system(size: 9, weight: .heavy))
+                            .foregroundStyle(Color.ink)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(auth.isAdmin ? Color.lime : Color.sbBlue.opacity(0.6), in: Capsule())
+                    }
+                }
+                Text("Hello, \(displayName.split(separator: " ").first.map(String.init) ?? displayName)")
                     .font(.system(size: 30, weight: .heavy, design: .rounded))
                     .foregroundStyle(Color.ink)
                 Text("Ready for your next project?")
@@ -96,14 +107,7 @@ struct HomeView: View {
                     .foregroundStyle(Color.muted)
             }
             Spacer()
-            NavigationLink(value: AppRoute.profile(nil)) {
-                Text(initials)
-                    .font(.headline.weight(.heavy))
-                    .foregroundStyle(Color.ink)
-                    .frame(width: 48, height: 48)
-                    .background(Color.lime, in: Circle())
-            }
-            .accessibilityLabel("My Climber Profile")
+            ProfileNavButton(size: 48)
         }
     }
 

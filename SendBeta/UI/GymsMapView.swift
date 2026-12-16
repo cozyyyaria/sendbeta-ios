@@ -106,7 +106,7 @@ struct GymsMapView: View {
         .navigationTitle("Climbing gyms")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     showHomeProfileSheet = true
                 } label: {
@@ -114,6 +114,7 @@ struct GymsMapView: View {
                         .font(.caption.weight(.semibold))
                 }
                 .accessibilityLabel("Set Home City & Home Gym")
+                ProfileNavButton(size: 30)
             }
         }
         .sheet(isPresented: $showHomeProfileSheet) {

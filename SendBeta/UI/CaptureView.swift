@@ -41,6 +41,13 @@ struct CaptureView: View {
         }
         .toolbarColorScheme(.dark, for: .navigationBar)
         .toolbarBackground(Color.ink, for: .navigationBar)
+        .toolbar {
+            if route == nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ProfileNavButton(size: 30)
+                }
+            }
+        }
         .navigationDestination(item: $pushed) { $0.view }
         .onChange(of: videoPickerItem) { _, item in
             guard let item else { return }

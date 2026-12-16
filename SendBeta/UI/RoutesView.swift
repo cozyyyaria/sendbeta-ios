@@ -115,6 +115,7 @@ struct RoutesView: View {
                 .accessibilityLabel("Scan wall")
                 Button { showAdd = true } label: { Image(systemName: "plus") }
                     .accessibilityLabel("Add route")
+                ProfileNavButton(size: 30)
             }
         }
         .sheet(isPresented: $showAdd) {

@@ -1,5 +1,6 @@
 import UIKit
 import AVFoundation
+import Vision
 
 struct WallDetectionResult: Sendable {
     enum Source: String, Sendable {
@@ -64,8 +65,12 @@ enum AutoWallDetector {
         )
     }
 
-    /// SAM-2 style "Magic Wand" tap-to-select: isolates a SINGLE climbing hold or volume from one tap,
-    /// traces its exact outer boundary via Moore-Neighbor tracing, and simplifies it with Douglas-Peucker (`approxPolyDP`).
+    /// SAM-2 / Crux style "Magic Wand" tap-to-select:
+    /// 1. On iOS 17+, first tries Apple's on-device Neural Engine `VNGenerateForegroundInstanceMaskRequest`
+    ///    on a tight multi-scale crop centered on the tap (isolates 3D volumes, chalked holds, black holds,
+    ///    and holds on painted wall panels).
+    /// 2. Falls back seamlessly to a 512px Sobel-edge-barrier + chroma/shadow-tolerant CIELAB region grower
+    ///    with hole sealing, Moore-Neighbor contour tracing, Douglas-Peucker simplification, and rim padding.
     static func segmentSingleHold(
         in image: UIImage,
         at tapPoint: NormPoint,
@@ -75,8 +80,15 @@ enum AutoWallDetector {
         guard let cg = upright.cgImage else {
             return fallbackManualHold(at: tapPoint, role: role)
         }
-        let targetW = 400
-        let targetH = max(220, Int((Double(cg.height) / Double(max(cg.width, 1))) * Double(targetW)))
+
+        // Tier 1: Apple Vision Neural Engine instance segmentation on tight crop around tap
+        if let visionHold = segmentWithAppleVisionMask(cgImage: cg, at: tapPoint, role: role) {
+            return visionHold
+        }
+
+        // Tier 2: 512px Sobel-edge-barrier + shadow-tolerant chroma CIELAB region grower
+        let targetW = 512
+        let targetH = max(280, Int((Double(cg.height) / Double(max(cg.width, 1))) * Double(targetW)))
         let bytesPerRow = targetW * 4
         var rgba = [UInt8](repeating: 0, count: targetH * bytesPerRow)
 
@@ -97,6 +109,7 @@ enum AutoWallDetector {
         var labs = [HoldColorClusterer.LAB](repeating: .init(l: 50, a: 0, b: 0), count: pixelCount)
         var sats = [Double](repeating: 0, count: pixelCount)
         var vals = [Double](repeating: 0, count: pixelCount)
+        var lumas = [Double](repeating: 0, count: pixelCount)
 
         for y in 0..<targetH {
             for x in 0..<targetW {
@@ -106,19 +119,24 @@ enum AutoWallDetector {
                 let g = Double(rgba[off + 1]) / 255.0
                 let b = Double(rgba[off + 2]) / 255.0
                 let maxC = max(r, g, b), minC = min(r, g, b)
-                labs[i] = HoldColorClusterer.rgbToLab(r: r, g: g, b: b)
+                let lab = HoldColorClusterer.rgbToLab(r: r, g: g, b: b)
+                labs[i] = lab
                 sats[i] = maxC > 0 ? (maxC - minC) / maxC : 0
                 vals[i] = maxC
+                lumas[i] = lab.l
             }
         }
+
+        let edges = computeSobelGradient(lumas: lumas, width: targetW, height: targetH)
 
         let sx = min(max(Int((tapPoint.x * Double(targetW)).rounded()), 1), targetW - 2)
         let sy = min(max(Int((tapPoint.y * Double(targetH)).rounded()), 1), targetH - 2)
 
-        // 1. Sample seed CIELAB from a 5×5 neighborhood around the tap (preferring non-chalk pixels)
+        // 1. Sample seed CIELAB from a 5×5 neighborhood around the tap (preferring highest-chroma interior pixels)
         var lSum = 0.0, aSum = 0.0, bSum = 0.0, n = 0.0
         var rSum = 0.0, gSum = 0.0, blSum = 0.0
         var fbL = 0.0, fbA = 0.0, fbB = 0.0, fbN = 0.0
+        var seedSatSum = 0.0
         for dy in -2...2 {
             for dx in -2...2 {
                 let nx = sx + dx, ny = sy + dy
@@ -126,8 +144,9 @@ enum AutoWallDetector {
                 let idx = ny * targetW + nx
                 let lab = labs[idx]
                 fbL += lab.l; fbA += lab.a; fbB += lab.b; fbN += 1
-                if vals[idx] > 0.88 && sats[idx] < 0.14 { continue }
+                if vals[idx] > 0.90 && sats[idx] < 0.12 { continue }
                 lSum += lab.l; aSum += lab.a; bSum += lab.b; n += 1
+                seedSatSum += sats[idx]
                 let off = ny * bytesPerRow + nx * 4
                 rSum += Double(rgba[off]) / 255.0
                 gSum += Double(rgba[off + 1]) / 255.0
@@ -137,30 +156,33 @@ enum AutoWallDetector {
         let seedLab: HoldColorClusterer.LAB = n > 0
             ? .init(l: lSum / n, a: aSum / n, b: bSum / n)
             : .init(l: fbL / max(fbN, 1), a: fbA / max(fbN, 1), b: fbB / max(fbN, 1))
+        let seedIsColorful = (n > 0 ? (seedSatSum / n) : 0) >= 0.22
 
-        // 2. Estimate local surrounding wall color from a ring ~28px away to prevent bleeding onto wall
+        // 2. Estimate local surrounding wall color from two concentric rings around the tap
         var wallLs: [Double] = [], wallAs: [Double] = [], wallBs: [Double] = []
-        let ringR = Double(min(targetW, targetH)) * 0.12
-        for k in 0..<16 {
-            let theta = Double(k) * (.pi * 2.0 / 16.0)
-            let wx = Int((Double(sx) + cos(theta) * ringR).rounded())
-            let wy = Int((Double(sy) + sin(theta) * ringR).rounded())
-            if wx >= 0, wx < targetW, wy >= 0, wy < targetH {
-                let lab = labs[wy * targetW + wx]
-                if HoldColorClusterer.deltaE(lab, seedLab) > 16.0 {
-                    wallLs.append(lab.l); wallAs.append(lab.a); wallBs.append(lab.b)
+        for mult in [0.09, 0.14] {
+            let ringR = Double(min(targetW, targetH)) * mult
+            for k in 0..<16 {
+                let theta = Double(k) * (.pi * 2.0 / 16.0)
+                let wx = Int((Double(sx) + cos(theta) * ringR).rounded())
+                let wy = Int((Double(sy) + sin(theta) * ringR).rounded())
+                if wx >= 0, wx < targetW, wy >= 0, wy < targetH {
+                    let lab = labs[wy * targetW + wx]
+                    if HoldColorClusterer.deltaE(lab, seedLab) > 14.0 {
+                        wallLs.append(lab.l); wallAs.append(lab.a); wallBs.append(lab.b)
+                    }
                 }
             }
         }
-        let wallLab: HoldColorClusterer.LAB? = wallLs.count >= 4
+        let wallLab: HoldColorClusterer.LAB? = wallLs.count >= 5
             ? .init(l: wallLs.sorted()[wallLs.count / 2],
                     a: wallAs.sorted()[wallAs.count / 2],
                     b: wallBs.sorted()[wallBs.count / 2])
             : nil
 
-        // 3. Edge-aware BFS region grow from the tap point, capped to a reasonable hold/volume extent
-        let maxSpanPx = Int(Double(min(targetW, targetH)) * 0.30)
-        let maxPixels = Int(Double(pixelCount) * 0.08)
+        // 3. Shadow-tolerant, Sobel-edge-barrier BFS region growing from the tap point
+        let maxSpanPx = Int(Double(min(targetW, targetH)) * 0.28)
+        let maxPixels = Int(Double(pixelCount) * 0.075)
         var visited = [Bool](repeating: false, count: pixelCount)
         let startIdx = sy * targetW + sx
         visited[startIdx] = true
@@ -191,14 +213,27 @@ enum AutoWallDetector {
                 guard abs(nx - sx) <= maxSpanPx, abs(ny - sy) <= maxSpanPx else { continue }
 
                 let nLab = labs[nIdx]
-                let dSeed = HoldColorClusterer.deltaE(seedLab, nLab)
-                let dStep = HoldColorClusterer.deltaE(curLab, nLab)
+                // Hue/chroma-aware distance lets 3D pyramid facets & shadowed bowls stay unified
+                let dSeedChroma = chromaWeightedDeltaE(seedLab, nLab)
+                let dSeedFull = HoldColorClusterer.deltaE(seedLab, nLab)
+                let dStep = seedIsColorful ? chromaWeightedDeltaE(curLab, nLab) : HoldColorClusterer.deltaE(curLab, nLab)
+
                 if let wallLab {
-                    let dWall = HoldColorClusterer.deltaE(wallLab, nLab)
-                    if dWall < dSeed * 0.72 && dWall < 14.0 { continue }
+                    let dWall = seedIsColorful ? chromaWeightedDeltaE(wallLab, nLab) : HoldColorClusterer.deltaE(wallLab, nLab)
+                    let dSeedCmp = seedIsColorful ? dSeedChroma : dSeedFull
+                    if dWall < dSeedCmp * 0.76 && dWall < 15.0 { continue }
                 }
-                let isChalkInside = vals[nIdx] > 0.78 && sats[nIdx] < 0.22 && dStep <= 26.0
-                if isChalkInside || (dSeed <= 24.0 && dStep <= 16.0) {
+
+                // Stop cleanly at strong 3D perimeter edge if moving away from seed color
+                let strongEdge = edges[nIdx] > 42.0 && dSeedChroma > 18.0
+                if strongEdge { continue }
+
+                let isChalkInside = vals[nIdx] > 0.72 && sats[nIdx] < 0.24 && dStep <= 24.0 && edges[nIdx] < 36.0
+                let matchesHold: Bool = seedIsColorful
+                    ? (dSeedChroma <= 26.0 && abs(seedLab.l - nLab.l) <= 46.0 && dStep <= 22.0)
+                    : (dSeedFull <= 24.0 && dStep <= 17.0)
+
+                if isChalkInside || matchesHold {
                     visited[nIdx] = true
                     queue.append(nIdx)
                 }
@@ -210,7 +245,6 @@ enum AutoWallDetector {
         let wNorm = Double(bw) / Double(targetW)
         let hNorm = Double(bh) / Double(targetH)
 
-        // If region failed to isolate a plausible hold (too tiny or swallowed background), use neat fallback
         guard pixels.count >= 12, pixels.count < maxPixels, wNorm <= 0.34, hNorm <= 0.34 else {
             return fallbackManualHold(at: tapPoint, role: role)
         }
@@ -219,7 +253,8 @@ enum AutoWallDetector {
         for p in pixels { sumX += Double(p.x); sumY += Double(p.y) }
         let cxPx = sumX / Double(pixels.count)
         let cyPx = sumY / Double(pixels.count)
-        let contour = extractHoldContour(pixels: pixels, cxPx: cxPx, cyPx: cyPx, width: targetW, height: targetH)
+        let rawContour = extractHoldContour(pixels: pixels, cxPx: cxPx, cyPx: cyPx, width: targetW, height: targetH)
+        let paddedContour = expandContour(rawContour, center: NormPoint(x: cxPx / Double(targetW), y: cyPx / Double(targetH)), marginNorm: 0.004)
 
         let rAvg = n > 0 ? rSum / n : 0.85
         let gAvg = n > 0 ? gSum / n : 1.0
@@ -228,14 +263,14 @@ enum AutoWallDetector {
             | (UInt32(min(max((gAvg * 255).rounded(), 0), 255)) << 8)
             | UInt32(min(max((bAvg * 255).rounded(), 0), 255))
         let sizeNorm = (wNorm + hNorm) / 2.0
-        let holdType: String = sizeNorm > 0.11 ? "Volume" : (sizeNorm > 0.062 ? "Jug" : (sizeNorm > 0.036 ? "Crimp" : "Foot Chip"))
+        let holdType: String = sizeNorm > 0.11 ? "Volume" : (sizeNorm > 0.062 ? "Jug" : (sizeNorm > 0.032 ? "Crimp" : "Foot Chip"))
 
         return ScannedHold(
             id: "wand-\(UUID().uuidString.prefix(8))",
             x: cxPx / Double(targetW),
             y: cyPx / Double(targetH),
-            w: max(wNorm, 0.025),
-            h: max(hNorm, 0.025),
+            w: max(wNorm, 0.022),
+            h: max(hNorm, 0.022),
             colorName: "Route",
             colorHex: hex,
             holdType: holdType,
@@ -243,9 +278,209 @@ enum AutoWallDetector {
             isStartCandidate: role == .start,
             isManual: true,
             inActiveRoute: true,
-            contour: contour.count >= 3 ? contour : nil,
+            contour: paddedContour.count >= 3 ? paddedContour : nil,
             role: role
         )
+    }
+
+    /// Uses Apple's built-in iOS 17+ Neural Engine `VNGenerateForegroundInstanceMaskRequest` on a tight
+    /// multi-scale crop around the user's tap to isolate 3D climbing holds & volumes cleanly.
+    private static func segmentWithAppleVisionMask(
+        cgImage: CGImage,
+        at tapPoint: NormPoint,
+        role: HoldRole
+    ) -> ScannedHold? {
+        let imgW = Double(cgImage.width)
+        let imgH = Double(cgImage.height)
+        guard imgW >= 120, imgH >= 120 else { return nil }
+
+        // Try tight crop first (foot chips / crimps), then wider crop (jugs / volumes)
+        for cropFrac in [0.18, 0.32] {
+            let side = max(96.0, min(imgW, imgH) * cropFrac)
+            let tapPxX = tapPoint.x * imgW
+            let tapPxY = tapPoint.y * imgH
+            let cropRect = CGRect(
+                x: max(0, min(imgW - side, tapPxX - side / 2)),
+                y: max(0, min(imgH - side, tapPxY - side / 2)),
+                width: min(side, imgW),
+                height: min(side, imgH)
+            ).integral
+            guard cropRect.width >= 64, cropRect.height >= 64,
+                  let patch = cgImage.cropping(to: cropRect) else { continue }
+
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            let handler = VNImageRequestHandler(cgImage: patch, orientation: .up, options: [:])
+            guard (try? handler.perform([request])) != nil,
+                  let obs = request.results?.first,
+                  !obs.allInstances.isEmpty,
+                  let maskBuffer = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) else {
+                continue
+            }
+
+            CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
+            let mw = CVPixelBufferGetWidth(maskBuffer)
+            let mh = CVPixelBufferGetHeight(maskBuffer)
+            let rowBytes = CVPixelBufferGetBytesPerRow(maskBuffer)
+            guard let base = CVPixelBufferGetBaseAddress(maskBuffer), mw > 8, mh > 8 else { continue }
+
+            let pixFmt = CVPixelBufferGetPixelFormatType(maskBuffer)
+            let relTapX = (tapPxX - Double(cropRect.minX)) / Double(cropRect.width)
+            let relTapY = (tapPxY - Double(cropRect.minY)) / Double(cropRect.height)
+            let tx = min(max(Int((relTapX * Double(mw)).rounded()), 0), mw - 1)
+            let ty = min(max(Int((relTapY * Double(mh)).rounded()), 0), mh - 1)
+
+            func isForeground(_ x: Int, _ y: Int) -> Bool {
+                if pixFmt == kCVPixelFormatType_OneComponent32Float {
+                    let row = base.advanced(by: y * rowBytes).assumingMemoryBound(to: Float32.self)
+                    return row[x] >= 0.5
+                } else {
+                    let row = base.advanced(by: y * rowBytes).assumingMemoryBound(to: UInt8.self)
+                    return row[x] >= 128
+                }
+            }
+
+            // Find seed near tap point (within ±4px)
+            var seed: (x: Int, y: Int)? = nil
+            outer: for r in 0...4 {
+                for dy in -r...r {
+                    for dx in -r...r {
+                        let nx = tx + dx, ny = ty + dy
+                        if nx >= 0, nx < mw, ny >= 0, ny < mh, isForeground(nx, ny) {
+                            seed = (nx, ny)
+                            break outer
+                        }
+                    }
+                }
+            }
+            guard let start = seed else { continue }
+
+            // Extract connected component at tap point
+            var visited = [Bool](repeating: false, count: mw * mh)
+            var queue = [start.y * mw + start.x]
+            visited[start.y * mw + start.x] = true
+            var head = 0
+            var pixels: [(x: Int, y: Int)] = []
+            var borderHits = 0
+            var minX = start.x, maxX = start.x, minY = start.y, maxY = start.y
+
+            while head < queue.count {
+                let cur = queue[head]
+                head += 1
+                let cy = cur / mw
+                let cx = cur - cy * mw
+                pixels.append((cx, cy))
+                if cx == 0 || cx == mw - 1 || cy == 0 || cy == mh - 1 { borderHits += 1 }
+                if cx < minX { minX = cx }
+                if cx > maxX { maxX = cx }
+                if cy < minY { minY = cy }
+                if cy > maxY { maxY = cy }
+
+                for nIdx in [cur - 1, cur + 1, cur - mw, cur + mw] {
+                    guard nIdx >= 0, nIdx < mw * mh, !visited[nIdx] else { continue }
+                    let ny = nIdx / mw
+                    let nx = nIdx - ny * mw
+                    if abs(nx - cx) + abs(ny - cy) == 1 && isForeground(nx, ny) {
+                        visited[nIdx] = true
+                        queue.append(nIdx)
+                    }
+                }
+            }
+
+            let areaRatio = Double(pixels.count) / Double(mw * mh)
+            let borderRatio = Double(borderHits) / Double(max(2 * (mw + mh), 1))
+            // Must be a clean, bounded hold inside the crop (not background wall bleeding to edges)
+            guard areaRatio >= 0.015, areaRatio <= 0.58, borderRatio < 0.18 else { continue }
+
+            var sx = 0.0, sy = 0.0
+            for p in pixels { sx += Double(p.x); sy += Double(p.y) }
+            let cxMask = sx / Double(pixels.count)
+            let cyMask = sy / Double(pixels.count)
+            let localContour = extractHoldContour(pixels: pixels, cxPx: cxMask, cyPx: cyMask, width: mw, height: mh)
+            guard localContour.count >= 4 else { continue }
+
+            // Map patch-normalized coordinates back to full-wall normalized [0, 1]
+            let fullContour = localContour.map { pt in
+                NormPoint(
+                    x: min(max((Double(cropRect.minX) + pt.x * Double(cropRect.width)) / imgW, 0), 1),
+                    y: min(max((Double(cropRect.minY) + pt.y * Double(cropRect.height)) / imgH, 0), 1)
+                )
+            }
+            let cxFull = (Double(cropRect.minX) + (cxMask / Double(mw)) * Double(cropRect.width)) / imgW
+            let cyFull = (Double(cropRect.minY) + (cyMask / Double(mh)) * Double(cropRect.height)) / imgH
+            let wFull = (Double(maxX - minX + 1) / Double(mw)) * Double(cropRect.width) / imgW
+            let hFull = (Double(maxY - minY + 1) / Double(mh)) * Double(cropRect.height) / imgH
+            let padded = expandContour(fullContour, center: NormPoint(x: cxFull, y: cyFull), marginNorm: 0.004)
+            let sizeNorm = (wFull + hFull) / 2.0
+            let holdType: String = sizeNorm > 0.11 ? "Volume" : (sizeNorm > 0.062 ? "Jug" : (sizeNorm > 0.032 ? "Crimp" : "Foot Chip"))
+
+            return ScannedHold(
+                id: "vision-\(UUID().uuidString.prefix(8))",
+                x: cxFull,
+                y: cyFull,
+                w: max(wFull, 0.022),
+                h: max(hFull, 0.022),
+                colorName: "Route",
+                colorHex: 0xFFFFFF,
+                holdType: holdType,
+                confidence: 0.99,
+                isStartCandidate: role == .start,
+                isManual: true,
+                inActiveRoute: true,
+                contour: padded,
+                role: role
+            )
+        }
+        return nil
+    }
+
+    /// CIEDE-inspired Hue/Chroma-weighted LAB distance:
+    /// Tolerates 3D shading lightness & radial chroma drops across lit/shadowed pyramid volume facets
+    /// while strongly separating different hold hues and neutral gray/beige walls.
+    static func chromaWeightedDeltaE(_ p: HoldColorClusterer.LAB, _ q: HoldColorClusterer.LAB) -> Double {
+        let dl = (p.l - q.l) * 0.35
+        let da = p.a - q.a
+        let db = p.b - q.b
+        let c1 = hypot(p.a, p.b)
+        let c2 = hypot(q.a, q.b)
+        let dc = (c1 - c2) * 0.65
+        let dhSq = max(0, da * da + db * db - (c1 - c2) * (c1 - c2))
+        let dh = sqrt(dhSq) * 1.6
+        return sqrt(dl * dl + dc * dc + dh * dh)
+    }
+
+    /// Computes a fast 3×3 Sobel gradient magnitude on the CIELAB L-channel to detect crisp 3D hold boundaries.
+    static func computeSobelGradient(lumas: [Double], width: Int, height: Int) -> [Double] {
+        var grad = [Double](repeating: 0, count: width * height)
+        guard width > 2, height > 2 else { return grad }
+        for y in 1..<(height - 1) {
+            for x in 1..<(width - 1) {
+                let i = y * width + x
+                let tl = lumas[i - width - 1], tc = lumas[i - width], tr = lumas[i - width + 1]
+                let ml = lumas[i - 1],                                mr = lumas[i + 1]
+                let bl = lumas[i + width - 1], bc = lumas[i + width], br = lumas[i + width + 1]
+                let gx = -tl + tr - 2 * ml + 2 * mr - bl + br
+                let gy = -tl - 2 * tc - tr + bl + 2 * bc + br
+                grad[i] = hypot(gx, gy)
+            }
+        }
+        return grad
+    }
+
+    /// Gently expands a hold polygon outward by `marginNorm` so the white outline wraps cleanly around the
+    /// hold's outer rim (Crux style) instead of cutting inside the hold texture.
+    static func expandContour(_ contour: [NormPoint], center: NormPoint, marginNorm: Double) -> [NormPoint] {
+        guard contour.count >= 3, marginNorm > 0 else { return contour }
+        return contour.map { pt in
+            let dx = pt.x - center.x
+            let dy = pt.y - center.y
+            let dist = hypot(dx, dy)
+            guard dist > 1e-5 else { return pt }
+            return NormPoint(
+                x: min(max(pt.x + (dx / dist) * marginNorm, 0), 1),
+                y: min(max(pt.y + (dy / dist) * marginNorm, 0), 1)
+            )
+        }
     }
 
     private static func fallbackManualHold(at pt: NormPoint, role: HoldRole) -> ScannedHold {
@@ -313,7 +548,9 @@ enum AutoWallDetector {
         )
     }
 
-    /// Pure on-device guided region-grow detector seeded by user annotations.
+    /// Pure on-device guided region-grow detector seeded by user annotations:
+    /// Uses chroma-weighted CIELAB matching so tapping 1–2 holds of a route finds bright, shadowed,
+    /// and chalked holds of the same color family (including tiny foot chips and 3D volumes).
     static func detectGuidedLocally(
         in image: UIImage,
         seedPoints: [NormPoint],
@@ -321,8 +558,8 @@ enum AutoWallDetector {
     ) -> [ScannedHold] {
         let upright = image.normalizedUpImage()
         guard let cg = upright.cgImage, !seedPoints.isEmpty else { return [] }
-        let targetW = 360
-        let targetH = max(200, Int((Double(cg.height) / Double(max(cg.width, 1))) * Double(targetW)))
+        let targetW = 480
+        let targetH = max(260, Int((Double(cg.height) / Double(max(cg.width, 1))) * Double(targetW)))
         let bytesPerRow = targetW * 4
         var rgba = [UInt8](repeating: 0, count: targetH * bytesPerRow)
 
@@ -357,11 +594,11 @@ enum AutoWallDetector {
         }
 
         // 1. Sample each user annotation seed's interior CIELAB color (preferring non-chalk pixels near the tap)
-        var seedLabs: [HoldColorClusterer.LAB] = []
+        var seedSamples: [(lab: HoldColorClusterer.LAB, colorful: Bool)] = []
         for pt in seedPoints {
             let cx = min(max(Int((pt.x * Double(targetW)).rounded()), 1), targetW - 2)
             let cy = min(max(Int((pt.y * Double(targetH)).rounded()), 1), targetH - 2)
-            var lSum = 0.0, aSum = 0.0, bSum = 0.0, n = 0.0
+            var lSum = 0.0, aSum = 0.0, bSum = 0.0, satSum = 0.0, n = 0.0
             var fbL = 0.0, fbA = 0.0, fbB = 0.0, fbN = 0.0
             for dy in -4...4 {
                 for dx in -4...4 {
@@ -370,28 +607,48 @@ enum AutoWallDetector {
                     let i = ny * targetW + nx
                     let lab = labs[i]
                     fbL += lab.l; fbA += lab.a; fbB += lab.b; fbN += 1
-                    // Skip glare/chalk if non-chalk pixels exist at the seed
-                    if vals[i] > 0.88 && sats[i] < 0.14 { continue }
-                    lSum += lab.l; aSum += lab.a; bSum += lab.b; n += 1
+                    if vals[i] > 0.90 && sats[i] < 0.12 { continue }
+                    lSum += lab.l; aSum += lab.a; bSum += lab.b; satSum += sats[i]; n += 1
                 }
             }
             if n > 0 {
-                seedLabs.append(.init(l: lSum / n, a: aSum / n, b: bSum / n))
+                seedSamples.append((.init(l: lSum / n, a: aSum / n, b: bSum / n), (satSum / n) >= 0.22))
             } else if fbN > 0 {
-                seedLabs.append(.init(l: fbL / fbN, a: fbA / fbN, b: fbB / fbN))
+                seedSamples.append((.init(l: fbL / fbN, a: fbA / fbN, b: fbB / fbN), false))
             }
         }
-        guard !seedLabs.isEmpty else { return [] }
+        guard !seedSamples.isEmpty else { return [] }
 
-        // 2. Build guided foreground mask: pixels close in CIELAB to any user seed color
+        // 2. Build guided foreground mask using chroma-weighted CIELAB for colorful holds & full CIELAB for black/white holds
         var mask = [Bool](repeating: false, count: pixelCount)
-        let colorTolerance = 20.0
         for i in 0..<pixelCount {
             let lab = labs[i]
-            if seedLabs.contains(where: { HoldColorClusterer.deltaE(lab, $0) <= colorTolerance }) {
-                mask[i] = true
+            let matches = seedSamples.contains { seed in
+                if seed.colorful {
+                    return chromaWeightedDeltaE(lab, seed.lab) <= 23.0 && abs(lab.l - seed.lab.l) <= 44.0
+                } else {
+                    return HoldColorClusterer.deltaE(lab, seed.lab) <= 20.0
+                }
+            }
+            if matches { mask[i] = true }
+        }
+
+        // Seal 1-pixel chalk & bolt holes inside matched holds
+        var sealed = mask
+        for y in 1..<(targetH - 1) {
+            for x in 1..<(targetW - 1) {
+                let i = y * targetW + x
+                if !mask[i] {
+                    var on = 0
+                    if mask[i - 1] { on += 1 }
+                    if mask[i + 1] { on += 1 }
+                    if mask[i - targetW] { on += 1 }
+                    if mask[i + targetW] { on += 1 }
+                    if on >= 3 { sealed[i] = true }
+                }
             }
         }
+        mask = sealed
 
         // 3. Connected-component extraction around matching regions
         var visited = [Bool](repeating: false, count: pixelCount)
@@ -399,8 +656,8 @@ enum AutoWallDetector {
         queue.reserveCapacity(512)
         var holds: [ScannedHold] = []
 
-        let minArea = max(14, pixelCount / 6500)
-        let maxArea = pixelCount / 10
+        let minArea = max(14, pixelCount / 8500)
+        let maxArea = pixelCount / 12
 
         for y in 1..<(targetH - 1) {
             for x in 1..<(targetW - 1) {
@@ -443,7 +700,7 @@ enum AutoWallDetector {
                 let bh = maxY - minY + 1
                 let aspect = Double(max(bw, bh)) / Double(max(min(bw, bh), 1))
                 let fill = Double(area) / Double(max(bw * bh, 1))
-                guard aspect <= 5.0, fill >= 0.18 else { continue }
+                guard aspect <= 4.6, fill >= 0.22 else { continue }
 
                 var sx = 0.0, sy = 0.0
                 for p in pixels { sx += Double(p.x); sy += Double(p.y) }
@@ -453,9 +710,8 @@ enum AutoWallDetector {
                 let cy = cyPx / Double(targetH)
                 let wNorm = Double(bw) / Double(targetW)
                 let hNorm = Double(bh) / Double(targetH)
-                guard wNorm >= 0.012, hNorm >= 0.012, wNorm <= 0.30, hNorm <= 0.30 else { continue }
+                guard wNorm >= 0.010, hNorm >= 0.010, wNorm <= 0.28, hNorm <= 0.28 else { continue }
 
-                // Skip holds the user explicitly rejected
                 if rejectedPoints.contains(where: { hypot($0.x - cx, $0.y - cy) <= max(0.04, max(wNorm, hNorm) * 0.6) }) {
                     continue
                 }
@@ -463,9 +719,10 @@ enum AutoWallDetector {
                     continue
                 }
 
-                let contour = extractHoldContour(pixels: pixels, cxPx: cxPx, cyPx: cyPx, width: targetW, height: targetH)
+                let rawContour = extractHoldContour(pixels: pixels, cxPx: cxPx, cyPx: cyPx, width: targetW, height: targetH)
+                let contour = expandContour(rawContour, center: NormPoint(x: cx, y: cy), marginNorm: 0.0035)
                 let sizeNorm = (wNorm + hNorm) / 2.0
-                let holdType: String = sizeNorm > 0.11 ? "Volume" : (sizeNorm > 0.062 ? "Jug" : (sizeNorm > 0.036 ? "Crimp" : "Foot Chip"))
+                let holdType: String = sizeNorm > 0.11 ? "Volume" : (sizeNorm > 0.062 ? "Jug" : (sizeNorm > 0.032 ? "Crimp" : "Foot Chip"))
                 let nearSeed = seedPoints.contains { hypot($0.x - cx, $0.y - cy) <= max(0.05, max(wNorm, hNorm) * 0.7) }
 
                 holds.append(ScannedHold(
@@ -475,7 +732,7 @@ enum AutoWallDetector {
                     w: wNorm,
                     h: hNorm,
                     colorName: "Route",
-                    colorHex: 0xD9FF52,
+                    colorHex: 0xFFFFFF,
                     holdType: holdType,
                     confidence: nearSeed ? 0.99 : 0.88,
                     isStartCandidate: cy > 0.72,
@@ -490,14 +747,7 @@ enum AutoWallDetector {
         for (idx, pt) in seedPoints.enumerated() {
             let covered = holds.contains { hypot($0.x - pt.x, $0.y - pt.y) <= max(0.045, max($0.w, $0.h) * 0.7) }
             if !covered {
-                holds.append(ScannedHold(
-                    id: "seed-\(idx + 1)",
-                    x: pt.x, y: pt.y, w: 0.05, h: 0.05,
-                    colorName: "Route", colorHex: 0xD9FF52,
-                    holdType: "Crimp", confidence: 1.0,
-                    isStartCandidate: pt.y > 0.72,
-                    isManual: true, inActiveRoute: true
-                ))
+                holds.append(segmentSingleHold(in: upright, at: pt, role: pt.y > 0.72 ? .start : .hand))
             }
         }
 
@@ -980,13 +1230,14 @@ enum AutoWallDetector {
                 continue
             }
 
-            let contour = extractHoldContour(
+            let rawContour = extractHoldContour(
                 pixels: blob.pixels,
                 cxPx: cxPx,
                 cyPx: cyPx,
                 width: targetW,
                 height: targetH
             )
+            let contour = expandContour(rawContour, center: NormPoint(x: cx, y: cy), marginNorm: 0.0035)
 
             let sizeNorm = (wNorm + hNorm) / 2.0
             let holdType: String = sizeNorm > 0.11 ? "Volume" : (sizeNorm > 0.062 ? "Jug" : (sizeNorm > 0.036 ? "Crimp" : "Foot Chip"))
